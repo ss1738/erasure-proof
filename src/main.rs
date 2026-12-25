@@ -865,11 +865,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let app = router(state);
                 let listener = tokio::net::TcpListener::bind(&bind).await?;
                 println!("erasure-proof v{} API listening on http://{bind}", env!("CARGO_PKG_VERSION"));
-                axum::serve(listener, app).await?;
+                axum::serve(listener, app).with_graceful_shutdown(stop_requested()).await?;
                 Ok::<_, Box<dyn std::error::Error>>(())
             })?;
         }
     }
 
     Ok(())
+}
+
+/// Completes on Ctrl-C or SIGTERM. Containers need this: PID 1 ignores SIGTERM by default.
+async fn stop_requested() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

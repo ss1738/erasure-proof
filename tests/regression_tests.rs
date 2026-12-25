@@ -1143,3 +1143,24 @@ async fn an_unchanged_ledger_is_not_sent_to_rekor_twice() {
     seal(&mut store, "b", (10, 900), &[]);
     assert_eq!(store.ledger.rekor_anchor_for_root(url), None, "the root moved on");
 }
+
+#[cfg(unix)]
+#[test]
+fn serve_exits_cleanly_when_asked_to_stop() {
+    use std::io::{BufRead, BufReader};
+    let dir = TempDir::new("stop");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_erasure-proof"))
+        .env("ERASURE_KEK", KEK)
+        .args(["--state", dir.path().join("s.json").to_str().unwrap()])
+        .args(["serve", "--bind", "127.0.0.1:0"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    assert!(line.contains("listening"), "{line}");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    Command::new("kill").arg(child.id().to_string()).status().unwrap();
+    // A process killed by the signal has no exit code.
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}

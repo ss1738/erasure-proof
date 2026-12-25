@@ -56,6 +56,19 @@ Every erasure moves the surviving keys to a new epoch key and destroys the old o
 - Keystore copies made before you turned this on still work until you destroy them.
 - It cannot be turned off for a store that uses it.
 
+## Anchoring
+
+`anchor` records the current ledger root with an outside party, so a later rewrite of history can be noticed.
+
+```bash
+erasure-proof anchor --tsa-url https://freetsa.org/tsr
+erasure-proof anchor --rekor-url https://rekor.sigstore.dev
+```
+
+- An RFC 3161 authority returns a signed time.
+- A Rekor log publishes a permanent public entry with the hash of the root, the controller's public key and a signature. It holds no record or subject data, but anyone can link entries made with the same key. Version 2 logs do not state a time.
+- The whole log reply is saved with the anchor. `verify-bundle` checks that the entry is for the right root; look up its index in the log to confirm it is really there.
+
 ## Quickstart (CLI)
 
 ```bash
@@ -94,6 +107,15 @@ cargo run -- --state store.json serve --bind 0.0.0.0:8080
 ```
 
 Open `http://127.0.0.1:8080/demo` for the interactive walkthrough UI.
+
+### Docker
+
+```bash
+export ERASURE_KEK="replace-with-strong-passphrase" ERASURE_APPROVER_TOKENS="alice:replace-me"
+docker compose -f deploy/docker-compose.yml up --build -d
+```
+
+The container runs as user 10001, not root. If you have a volume from an image that ran as root, give it to that user once: `docker run --rm --user 0 -v <volume>:/v --entrypoint chown erasure-proof:0.4.0 -R 10001:10001 /v`.
 
 ### Endpoints
 
