@@ -8,10 +8,11 @@
 //! 3. `ledger.db` — Immutable WORM audit ledger with `BEFORE UPDATE` and `BEFORE DELETE`
 //!    SQLite abort triggers protecting `events` and `timestamp_anchors` from tampering.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 use crate::attestation::ErasureAttestation;
@@ -268,32 +269,53 @@ fn append_ledger(store: &ErasureStore, ledger_db: &Path) -> Result<(), StoreErro
 
 fn save_data_db(store: &ErasureStore, data_db: &Path) -> Result<(), StoreError> {
     let mut conn = open_data_db(data_db)?;
-    let tx = conn.transaction().map_err(db_err)?;
-    tx.execute("DELETE FROM vaults", []).map_err(db_err)?;
-    tx.execute("DELETE FROM attestations", []).map_err(db_err)?;
-    tx.execute("DELETE FROM payloads", []).map_err(db_err)?;
-    for (id, v) in &store.vaults {
-        tx.execute(
-            "INSERT INTO vaults (id, json) VALUES (?1, ?2)",
-            params![id, serde_json::to_string(v)?],
-        )
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_err)?;
+    sync_table(&tx, "vaults", &store.vaults)?;
+    sync_table(&tx, "attestations", &store.attestations)?;
+
+    // A payload never changes after sealing, so comparing IDs is enough.
+    let saved: BTreeSet<String> = read_column(&tx, "SELECT id FROM payloads")?.into_iter().collect();
+    for id in saved.iter().filter(|id| !store.payloads.contains_key(*id)) {
+        tx.execute("DELETE FROM payloads WHERE id = ?1", params![id]).map_err(db_err)?;
     }
-    for (id, a) in &store.attestations {
-        tx.execute(
-            "INSERT INTO attestations (id, json) VALUES (?1, ?2)",
-            params![id, serde_json::to_string(a)?],
-        )
-        .map_err(db_err)?;
-    }
-    for (id, p) in &store.payloads {
+    for (id, payload) in store.payloads.iter().filter(|(id, _)| !saved.contains(*id)) {
         tx.execute(
             "INSERT INTO payloads (id, json) VALUES (?1, ?2)",
-            params![id, serde_json::to_string(p)?],
+            params![id, serde_json::to_string(payload)?],
         )
         .map_err(db_err)?;
     }
     tx.commit().map_err(db_err)
+}
+
+/// Make an `(id, json)` table equal to `rows`, writing only what differs.
+fn sync_table<T: Serialize>(
+    conn: &Connection,
+    table: &str,
+    rows: &BTreeMap<String, T>,
+) -> Result<(), StoreError> {
+    let mut saved: BTreeMap<String, String> = {
+        let mut stmt = conn.prepare(&format!("SELECT id, json FROM {table}")).map_err(db_err)?;
+        let found = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db_err)?;
+        found.collect::<Result<_, _>>().map_err(db_err)?
+    };
+    for (id, row) in rows {
+        let json = serde_json::to_string(row)?;
+        if saved.remove(id).as_ref() != Some(&json) {
+            conn.execute(
+                &format!("INSERT OR REPLACE INTO {table} (id, json) VALUES (?1, ?2)"),
+                params![id, json],
+            )
+            .map_err(db_err)?;
+        }
+    }
+    for id in saved.keys() {
+        conn.execute(&format!("DELETE FROM {table} WHERE id = ?1"), params![id])
+            .map_err(db_err)?;
+    }
+    Ok(())
 }
 
 /// Write the keystore, detecting deletions so freed pages and the WAL get scrubbed.
@@ -312,14 +334,15 @@ fn save_keystore_db(
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
-        let existing_ids = read_column(&tx, "SELECT vault_id FROM wrapped_deks")?;
+        let existing_ids: BTreeSet<String> =
+            read_column(&tx, "SELECT vault_id FROM wrapped_deks")?.into_iter().collect();
         let erasing = existing_ids.iter().any(|id| !store.wrapped_deks.contains_key(id));
         let current = current_epoch(&tx)?
             .map(|epoch| epoch_root::key_for(epoch_root, &epoch))
             .transpose()?;
-        let epoch_key = match (epoch_root, current) {
-            (None, _) => None,
-            (Some(_), Some(key)) if !erasing => Some(key),
+        let (epoch_key, new_epoch) = match (epoch_root, current) {
+            (None, _) => (None, false),
+            (Some(_), Some(key)) if !erasing => (Some(key), false),
             (Some(path), current) => {
                 // Keys we cannot match may belong to another store: never overwrite them.
                 if current.is_none() && !epoch_root::read_keys(path)?.is_empty() {
@@ -334,7 +357,7 @@ fn save_keystore_db(
                     params![next.id()],
                 )
                 .map_err(db_err)?;
-                Some(next)
+                (Some(next), true)
             }
         };
         let sk_json = serde_json::to_string(
@@ -349,14 +372,18 @@ fn save_keystore_db(
         )
         .map_err(db_err)?;
 
-        for old_id in existing_ids {
-            if !store.wrapped_deks.contains_key(&old_id) {
+        for old_id in &existing_ids {
+            if !store.wrapped_deks.contains_key(old_id) {
                 tx.execute("DELETE FROM wrapped_deks WHERE vault_id = ?1", params![old_id])
                     .map_err(db_err)?;
                 deleted_any = true;
             }
         }
+        // A wrapped DEK never changes, so existing rows only need rewriting for a new epoch.
         for (vid, wrapped) in &store.wrapped_deks {
+            if !new_epoch && existing_ids.contains(vid) {
+                continue;
+            }
             let mut entry = serde_json::to_string(wrapped)?;
             if let Some(key) = &epoch_key {
                 entry = key.seal(vid, entry.as_bytes())?;
