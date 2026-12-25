@@ -65,8 +65,25 @@ export class ErasureProofClient {
     });
   }
 
-  decrypt(id: string) {
-    return this.request<{ id: string; data: string }>(`/vaults/${encodeURIComponent(id)}/decrypt`);
+  /** Pass holdId to read a record kept only for a legal hold. That read is logged. */
+  decrypt(id: string, holdId?: string) {
+    const query = holdId ? `?hold_id=${encodeURIComponent(holdId)}` : "";
+    return this.request<{ id: string; data: string }>(`/vaults/${encodeURIComponent(id)}/decrypt${query}`);
+  }
+
+  placeHold(id: string, holdId: string) {
+    return this.request<Record<string, unknown>>(`/vaults/${encodeURIComponent(id)}/hold`, {
+      method: "POST",
+      body: JSON.stringify({ hold_id: holdId }),
+    });
+  }
+
+  /** Release a hold. This destroys the key if an erasure was waiting for it. */
+  releaseHold(id: string, holdId: string) {
+    return this.request<Record<string, unknown>>(`/vaults/${encodeURIComponent(id)}/release-hold`, {
+      method: "POST",
+      body: JSON.stringify({ hold_id: holdId }),
+    });
   }
 
   withdraw(id: string, by = "controller", dsarTicketId?: string) {
@@ -76,10 +93,10 @@ export class ErasureProofClient {
     });
   }
 
-  requestShred(id: string, dsarTicketId?: string, requester?: string) {
+  requestShred(id: string, dsarTicketId?: string, requester?: string, dueInDays?: number) {
     return this.request<Record<string, unknown>>(`/vaults/${encodeURIComponent(id)}/request-shred`, {
       method: "POST",
-      body: JSON.stringify({ requester, dsar_ticket_id: dsarTicketId }),
+      body: JSON.stringify({ requester, dsar_ticket_id: dsarTicketId, due_in_days: dueInDays }),
     });
   }
 

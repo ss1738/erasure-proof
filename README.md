@@ -24,9 +24,29 @@ User requests deletion / TTL expires
                     └──▶ emit Ed25519 + MMR Disposition Certificate (JSON / HTML)
 ```
 
-- **No PII in the audit log:** Only 32-byte ciphertext commitments, subject hashes, and statutory basis codes are appended to the Merkle Mountain Range (MMR).
+- **Pseudonymous audit log:** The Merkle Mountain Range (MMR) holds ciphertext commitments, salted subject references and statutory basis codes. The salt is destroyed with the key, so after erasure a subject reference cannot be tested against guessed emails. Vault IDs, ticket IDs and hold IDs are stored as you supply them: do not put personal data in them. Ledgers written before v0.4 used unsalted subject hashes, and those entries stay guessable.
 - **Encrypted keystore:** Both the controller Ed25519 signing key and active per-record DEKs are AES-256-GCM wrapped under `ERASURE_KEK`.
-- **Negative proofs:** If an erasure obligation deadline passes without an attestation, `check-deadlines` emits an `ObligationMissed` event.
+- **Deadlines on record:** `request-shred` writes the request and its due date to the ledger. A late erasure shows up in the evidence bundle even if `check-deadlines` is never run.
+- **Legal holds:** `place-hold` stops every path that destroys a key. An erasure approved during a hold blocks ordinary access at once and completes when the last hold is released.
+
+## What a certificate proves
+
+A certificate proves that this keystore recorded the destruction of a record's key, at a position in the ledger that a third-party timestamp can fix in time. It does not prove that nobody copied the key or the plaintext beforehand, and it says nothing about data that was never sealed here. No software can prove those things.
+
+## Making old backups useless
+
+By default, a keystore backup taken before an erasure, together with the master key, can still decrypt the erased record. With SQLite storage, `--epoch-root` closes that gap:
+
+```bash
+erasure-proof --sqlite-dir ./store --epoch-root /unbacked-volume/epoch.json serve
+```
+
+Every erasure moves the surviving keys to a new epoch key and destroys the old one, so all earlier keystore copies stop working.
+
+- Keep the epoch file on storage with no backups, snapshots or versioning. Overwriting a file is not guaranteed to remove it from flash media.
+- Losing the file makes every record unreadable. Restoring a keystore copy from before the latest erasure also makes every record unreadable: that is the point.
+- Keystore copies made before you turned this on still work until you destroy them.
+- It cannot be turned off for a store that uses it.
 
 ## Quickstart (CLI)
 
@@ -74,7 +94,9 @@ Open `http://127.0.0.1:8080/demo` for the interactive walkthrough UI.
 - `GET /root`
 - `POST /vaults/seal`
 - `GET /vaults/{id}/decrypt` (returns `410 Gone` after key shred)
-- `POST /vaults/{id}/withdraw`
+- `POST /vaults/{id}/withdraw` (`200` when the key is destroyed, `202` with an `ErasureDeferred` certificate when a legal hold delays it)
+- `POST /vaults/{id}/request-shred` (optional `due_in_days`), `/approve-shred`, `/cancel-shred`
+- `POST /vaults/{id}/hold` and `/release-hold` with `{"hold_id": "..."}`. Read held data with `GET /vaults/{id}/decrypt?hold_id=...`; each read is written to the ledger
 - `POST /deadlines/check` (run this on a schedule: the server has no timer, so expired records stop decrypting at once but their DEKs are destroyed by this call)
 - `POST /verify`
 - `GET /certificates/{leaf_index}`

@@ -13,4 +13,5 @@
    kubectl exec deploy/erasure-proof -- erasure-proof --sqlite-dir /mnt/ep-sqlite export-bundle --out /tmp/evidence.json --html /tmp/evidence.html
    ```
 7. **Run only one writer:** Do not run CLI commands that change the store (`withdraw`, `seal`, `check-deadlines`, `anchor`) against the volumes while the server is running. The server refuses to write once its ledger is out of date (`409`) and must be restarted. `export-bundle`, `root` and `verify` are safe.
-8. **Plan for losing Tier 2:** The keystore is never backed up and also holds the controller signing key. Losing that volume makes every active record permanently unreadable and ends the ledger's signing identity.
+8. **Decide on an epoch file:** Without `--epoch-root`, any keystore copy that escapes the exclusions above can revive erased records while the master key exists. To close that, mount a separate volume with no snapshots or backups in BOTH the init container and the server, and set `ERASURE_EPOCH_ROOT` to a file on it. Losing that volume loses every record.
+9. **Plan for losing Tier 2:** The keystore is never backed up and also holds the controller signing key. Losing that volume makes every active record permanently unreadable and ends the ledger's signing identity.

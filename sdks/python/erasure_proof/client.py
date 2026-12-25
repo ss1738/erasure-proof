@@ -70,9 +70,20 @@ class ErasureProofClient:
             },
         )
 
-    def decrypt(self, vault_id: str) -> str:
+    def decrypt(self, vault_id: str, hold_id: Optional[str] = None) -> str:
+        """Pass hold_id to read a record kept only for a legal hold. That read is logged."""
         safe = urllib.parse.quote(vault_id, safe="")
-        return self._request("GET", f"/vaults/{safe}/decrypt")["data"]
+        suffix = f"?hold_id={urllib.parse.quote(hold_id, safe='')}" if hold_id else ""
+        return self._request("GET", f"/vaults/{safe}/decrypt{suffix}")["data"]
+
+    def place_hold(self, vault_id: str, hold_id: str) -> Dict[str, Any]:
+        safe = urllib.parse.quote(vault_id, safe="")
+        return self._request("POST", f"/vaults/{safe}/hold", {"hold_id": hold_id})
+
+    def release_hold(self, vault_id: str, hold_id: str) -> Dict[str, Any]:
+        """Release a hold. This destroys the key if an erasure was waiting for it."""
+        safe = urllib.parse.quote(vault_id, safe="")
+        return self._request("POST", f"/vaults/{safe}/release-hold", {"hold_id": hold_id})
 
     def withdraw(
         self, vault_id: str, by: str = "controller", dsar_ticket_id: Optional[str] = None
@@ -83,13 +94,21 @@ class ErasureProofClient:
         )
 
     def request_shred(
-        self, vault_id: str, dsar_ticket_id: Optional[str] = None, requester: Optional[str] = None
+        self,
+        vault_id: str,
+        dsar_ticket_id: Optional[str] = None,
+        requester: Optional[str] = None,
+        due_in_days: Optional[int] = None,
     ) -> Dict[str, Any]:
         safe = urllib.parse.quote(vault_id, safe="")
         return self._request(
             "POST",
             f"/vaults/{safe}/request-shred",
-            {"requester": requester, "dsar_ticket_id": dsar_ticket_id},
+            {
+                "requester": requester,
+                "dsar_ticket_id": dsar_ticket_id,
+                "due_in_days": due_in_days,
+            },
         )
 
     def approve_shred(self, vault_id: str, approver: Optional[str] = None) -> Dict[str, Any]:
