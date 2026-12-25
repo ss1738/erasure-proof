@@ -1,0 +1,19 @@
+[package]
+name = "erasure-proof"
+version = "0.1.0"
+edition = "2021"
+description = "Verifiable GDPR Art. 17 / NIST SP 800-88 crypto-shredding and erasure attestation engine with BLAKE3 MMR inclusion proofs."
+
+[dependencies]
+aes-gcm = "0.10"
+axum = "0.8"
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = "0.4"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+zeroize = { version = "1", features = ["derive"] }

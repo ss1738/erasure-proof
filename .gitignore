@@ -1,0 +1,4 @@
+/target
+*.json
+*.json.tmp
+.DS_Store
