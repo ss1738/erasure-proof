@@ -54,6 +54,12 @@ pub enum StoreError {
     VaultIdInUse(String),
     #[error("retention period has ended for vault: {0}")]
     RetentionExpired(String),
+    #[error("this keystore is protected by an epoch file; pass its path with --epoch-root")]
+    EpochRootRequired,
+    #[error("the epoch key for this keystore was destroyed or is missing: a keystore copy from before an erasure cannot be opened")]
+    EpochRetired,
+    #[error("the epoch file already holds a key that this keystore does not use; choose a new path")]
+    EpochRootInUse,
     #[error("erasure of vault {0} is approved and waiting for a legal hold; only hold access is allowed")]
     ErasurePending(String),
     #[error("vault {0} has no active legal hold named {1}")]

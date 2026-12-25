@@ -5,6 +5,7 @@ pub mod attestation;
 pub mod bundle;
 pub mod crypto_shred;
 pub mod demo;
+pub mod epoch_root;
 pub mod erasure_state;
 pub mod kms;
 pub mod ledger;

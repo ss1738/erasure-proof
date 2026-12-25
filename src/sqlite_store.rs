@@ -16,6 +16,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBeha
 
 use crate::attestation::ErasureAttestation;
 use crate::crypto_shred::{CryptoShredError, SealedPayload, WrappedSecret};
+use crate::epoch_root::{self, EpochKey};
 use crate::ledger::{DispositionEvent, DispositionLedger, TimestampAnchor};
 use crate::store::{ErasureStore, StoreError};
 use crate::vault::RetentionVault;
@@ -26,6 +27,8 @@ pub struct SqlitePaths {
     pub data_db: PathBuf,
     pub keystore_db: PathBuf,
     pub ledger_db: PathBuf,
+    /// Optional epoch key file (see `epoch_root`). Must be on storage with no history.
+    pub epoch_root: Option<PathBuf>,
 }
 
 impl SqlitePaths {
@@ -37,8 +40,14 @@ impl SqlitePaths {
             data_db: dir.join("data").join("data.db"),
             keystore_db: dir.join("keystore").join("keystore.db"),
             ledger_db: dir.join("ledger").join("ledger.db"),
+            epoch_root: None,
             dir,
         }
+    }
+
+    pub fn with_epoch_root(mut self, path: impl Into<PathBuf>) -> Self {
+        self.epoch_root = Some(path.into());
+        self
     }
 
     /// True if any of the three databases is present.
@@ -200,7 +209,7 @@ pub fn save_sqlite_store(store: &ErasureStore, paths: &SqlitePaths) -> Result<()
         }
     }
     append_ledger(store, &paths.ledger_db)?;
-    save_keystore_db(store, &paths.keystore_db)?;
+    save_keystore_db(store, &paths.keystore_db, paths.epoch_root.as_deref())?;
     save_data_db(store, &paths.data_db)
 }
 
@@ -288,24 +297,46 @@ fn save_data_db(store: &ErasureStore, data_db: &Path) -> Result<(), StoreError> 
 }
 
 /// Write the keystore, detecting deletions so freed pages and the WAL get scrubbed.
-fn save_keystore_db(store: &ErasureStore, keystore_db: &Path) -> Result<(), StoreError> {
+///
+/// With an epoch root, any deletion also moves the surviving entries to a new epoch
+/// key and destroys the old one, so earlier copies of this database become unreadable.
+fn save_keystore_db(
+    store: &ErasureStore,
+    keystore_db: &Path,
+    epoch_root: Option<&Path>,
+) -> Result<(), StoreError> {
     let mut deleted_any = false;
     {
         let mut conn = open_keystore_db(keystore_db)?;
-        let mut existing_ids = Vec::new();
-        {
-            let mut stmt = conn
-                .prepare("SELECT vault_id FROM wrapped_deks")
+        // Immediate: the epoch file is only ever changed while holding this lock.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let existing_ids = read_column(&tx, "SELECT vault_id FROM wrapped_deks")?;
+        let erasing = existing_ids.iter().any(|id| !store.wrapped_deks.contains_key(id));
+        let current = current_epoch(&tx)?
+            .map(|epoch| epoch_root::key_for(epoch_root, &epoch))
+            .transpose()?;
+        let epoch_key = match (epoch_root, current) {
+            (None, _) => None,
+            (Some(_), Some(key)) if !erasing => Some(key),
+            (Some(path), current) => {
+                // Keys we cannot match may belong to another store: never overwrite them.
+                if current.is_none() && !epoch_root::read_keys(path)?.is_empty() {
+                    return Err(StoreError::EpochRootInUse);
+                }
+                let next = EpochKey::generate();
+                // Hold both until the commit, so a crash on either side loses nothing.
+                let held: Vec<_> = current.into_iter().chain([next.clone()]).collect();
+                epoch_root::write_keys(path, &held)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('epoch', ?1)",
+                    params![next.id()],
+                )
                 .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(db_err)?;
-            for r in rows {
-                existing_ids.push(r.map_err(db_err)?);
+                Some(next)
             }
-        }
-
-        let tx = conn.transaction().map_err(db_err)?;
+        };
         let sk_json = serde_json::to_string(
             store
                 .wrapped_signing_key
@@ -326,19 +357,46 @@ fn save_keystore_db(store: &ErasureStore, keystore_db: &Path) -> Result<(), Stor
             }
         }
         for (vid, wrapped) in &store.wrapped_deks {
+            let mut entry = serde_json::to_string(wrapped)?;
+            if let Some(key) = &epoch_key {
+                entry = key.seal(vid, entry.as_bytes())?;
+            }
             tx.execute(
                 "INSERT OR REPLACE INTO wrapped_deks (vault_id, json) VALUES (?1, ?2)",
-                params![vid, serde_json::to_string(wrapped)?],
+                params![vid, entry],
             )
             .map_err(db_err)?;
         }
         tx.commit().map_err(db_err)?;
         set_mode_0600(keystore_db)?;
+        retire_old_epochs(&mut conn, epoch_root)?;
     }
     if deleted_any {
         compact_and_scrub_keystore(keystore_db)?;
     }
     Ok(())
+}
+
+fn current_epoch(conn: &Connection) -> Result<Option<String>, StoreError> {
+    conn.query_row("SELECT value FROM meta WHERE key = 'epoch'", [], |r| r.get(0))
+        .optional()
+        .map_err(db_err)
+}
+
+/// Destroy every epoch key except the one the committed keystore uses. Re-reads the
+/// epoch under the write lock, so it can never drop a key another writer just added.
+fn retire_old_epochs(conn: &mut Connection, epoch_root: Option<&Path>) -> Result<(), StoreError> {
+    let Some(path) = epoch_root else { return Ok(()) };
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_err)?;
+    if let Some(epoch) = current_epoch(&tx)? {
+        let keys = epoch_root::read_keys(path)?;
+        if keys.len() > 1 {
+            epoch_root::write_keys(path, &[epoch_root::key_for(Some(path), &epoch)?])?;
+        }
+    }
+    tx.commit().map_err(db_err)
 }
 
 /// Load ONLY the WORM audit ledger from `ledger.db` (no KEK, no keystore required).
@@ -458,7 +516,12 @@ pub fn load_sqlite_store(paths: &SqlitePaths, kek: [u8; 32]) -> Result<ErasureSt
     }
 
     let (wrapped_signing_key, wrapped_deks) = {
-        let conn = open_keystore_db(&paths.keystore_db)?;
+        let mut conn = open_keystore_db(&paths.keystore_db)?;
+        let epoch_key = current_epoch(&conn)?
+            .map(|epoch| epoch_root::key_for(paths.epoch_root.as_deref(), &epoch))
+            .transpose()?;
+        // Finish a rotation that a crash interrupted.
+        retire_old_epochs(&mut conn, paths.epoch_root.as_deref())?;
         let sk_json: String = conn
             .query_row("SELECT json FROM signing_key WHERE id = 1", [], |r| r.get(0))
             .map_err(db_err)?;
@@ -472,7 +535,11 @@ pub fn load_sqlite_store(paths: &SqlitePaths, kek: [u8; 32]) -> Result<ErasureSt
             .map_err(db_err)?
         {
             let (vid, json) = row.map_err(db_err)?;
-            deks.insert(vid, serde_json::from_str::<WrappedSecret>(&json)?);
+            let wrapped: WrappedSecret = match &epoch_key {
+                Some(key) => serde_json::from_slice(&key.open(&vid, &json)?)?,
+                None => serde_json::from_str(&json)?,
+            };
+            deks.insert(vid, wrapped);
         }
         (sk, deks)
     };
@@ -490,14 +557,8 @@ pub fn load_sqlite_store(paths: &SqlitePaths, kek: [u8; 32]) -> Result<ErasureSt
     // Anti-resurrection reconciliation against WORM ledger.db
     let scrubbed = store.reconcile_tombstones();
     if !scrubbed.is_empty() {
-        // Immediately delete & zero-scrub resurrected rows from keystore.db.
-        let conn = open_keystore_db(&paths.keystore_db)?;
-        for vid in &scrubbed {
-            conn.execute("DELETE FROM wrapped_deks WHERE vault_id = ?1", params![vid])
-                .map_err(db_err)?;
-        }
-        drop(conn);
-        compact_and_scrub_keystore(&paths.keystore_db)?;
+        // Delete the rows as a normal erasure would, including the epoch change.
+        save_keystore_db(&store, &paths.keystore_db, paths.epoch_root.as_deref())?;
     }
 
     Ok(store)

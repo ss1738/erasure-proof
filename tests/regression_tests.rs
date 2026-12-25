@@ -11,6 +11,7 @@ use erasure_proof::{
     SqlitePaths, StorePaths,
     TimestampAnchor, TimestampProvider,
 };
+use erasure_proof::store::StoreError;
 use rusqlite::Connection;
 
 const KEK: &str = "regression-master-kek";
@@ -733,4 +734,172 @@ fn certificate_html_escapes_caller_supplied_ids() {
     seal(&mut store, "<script>alert(1)</script>", (10, 900), &[]);
     let cert = store.ledger.issue_certificate(0).unwrap();
     assert!(!erasure_proof::render_certificate_html(&cert).contains("<script>alert"));
+}
+
+// ---- epoch root: erased keys must stay dead in old backups ----
+
+struct EpochFixture {
+    dir: TempDir,
+    paths: SqlitePaths,
+    root: std::path::PathBuf,
+}
+
+impl EpochFixture {
+    /// Two sealed records, saved, with a full copy of all three databases taken after.
+    fn new(name: &str, with_root: bool) -> (Self, ErasureStore) {
+        let dir = TempDir::new(name);
+        let root = dir.path().join("root").join("epoch.json");
+        let mut paths = SqlitePaths::in_dir(dir.path().join("live"));
+        if with_root {
+            paths = paths.with_epoch_root(&root);
+        }
+        let mut store = new_store();
+        seal(&mut store, "erase", (10, 900), &[]);
+        seal(&mut store, "keep", (10, 900), &[]);
+        save_sqlite_store(&store, &paths).unwrap();
+        let fixture = Self { dir, paths, root };
+        for (from, to) in fixture.backup_pairs() {
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            // Fold the WAL in so the copied file is complete.
+            rusqlite::Connection::open(&from)
+                .unwrap()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+            std::fs::copy(from, to).unwrap();
+        }
+        (fixture, store)
+    }
+
+    fn backup(&self) -> SqlitePaths {
+        SqlitePaths {
+            epoch_root: self.paths.epoch_root.clone(),
+            ..SqlitePaths::in_dir(self.dir.path().join("backup"))
+        }
+    }
+
+    fn backup_pairs(&self) -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
+        let (live, backup) = (&self.paths, self.backup());
+        vec![
+            (live.data_db.clone(), backup.data_db),
+            (live.keystore_db.clone(), backup.keystore_db),
+            (live.ledger_db.clone(), backup.ledger_db),
+        ]
+    }
+
+    fn load(&self) -> Result<ErasureStore, StoreError> {
+        load_sqlite_store(&self.paths, derive_kek(KEK))
+    }
+
+    fn held_keys(&self) -> Vec<serde_json::Value> {
+        serde_json::from_slice(&std::fs::read(&self.root).unwrap()).unwrap()
+    }
+}
+
+#[test]
+fn full_backup_plus_master_key_revives_an_erased_record_only_without_an_epoch_root() {
+    for with_root in [false, true] {
+        let (fixture, mut store) = EpochFixture::new("epoch-backup", with_root);
+        store.withdraw_and_shred("erase", subject(), None, 20).unwrap();
+        save_sqlite_store(&store, &fixture.paths).unwrap();
+
+        let revived = load_sqlite_store(&fixture.backup(), derive_kek(KEK));
+        if with_root {
+            assert!(matches!(revived, Err(StoreError::EpochRetired)));
+        } else {
+            assert!(revived.unwrap().decrypt_record("erase").is_ok(), "documents the gap");
+        }
+        let live = fixture.load().unwrap();
+        assert!(live.decrypt_record("keep").is_ok());
+        assert!(live.decrypt_record("erase").is_err());
+    }
+}
+
+#[test]
+fn epoch_changes_only_on_erasure_and_never_leaves_two_keys() {
+    let (fixture, mut store) = EpochFixture::new("epoch-rotate", true);
+    let first = fixture.held_keys();
+    seal(&mut store, "third", (10, 900), &[]);
+    save_sqlite_store(&store, &fixture.paths).unwrap();
+    assert_eq!(fixture.held_keys(), first);
+    assert!(load_sqlite_store(&fixture.backup(), derive_kek(KEK)).is_ok());
+
+    store.withdraw_and_shred("erase", subject(), None, 20).unwrap();
+    save_sqlite_store(&store, &fixture.paths).unwrap();
+    assert_eq!(fixture.held_keys().len(), 1);
+    assert_ne!(fixture.held_keys(), first);
+}
+
+#[test]
+fn crash_on_either_side_of_the_epoch_commit_loses_nothing() {
+    let (fixture, mut store) = EpochFixture::new("epoch-crash", true);
+    let old = fixture.held_keys()[0].clone();
+    let write_both = |a: &serde_json::Value, b: &serde_json::Value| {
+        std::fs::write(&fixture.root, serde_json::to_vec(&vec![a, b]).unwrap()).unwrap();
+    };
+
+    // Crash after the new key was written but before the keystore commit.
+    let unused = serde_json::to_value([9u8; 32]).unwrap();
+    write_both(&old, &unused);
+    assert!(fixture.load().unwrap().decrypt_record("keep").is_ok());
+    assert_eq!(fixture.held_keys(), vec![old.clone()]);
+
+    // Crash after the commit but before the old key was destroyed.
+    store.withdraw_and_shred("erase", subject(), None, 20).unwrap();
+    save_sqlite_store(&store, &fixture.paths).unwrap();
+    let new = fixture.held_keys()[0].clone();
+    write_both(&old, &new);
+    assert!(fixture.load().unwrap().decrypt_record("keep").is_ok());
+    assert_eq!(fixture.held_keys(), vec![new]);
+    assert!(load_sqlite_store(&fixture.backup(), derive_kek(KEK)).is_err());
+}
+
+#[test]
+fn erasure_finished_during_recovery_also_changes_the_epoch() {
+    let (fixture, mut store) = EpochFixture::new("epoch-recover", true);
+    let before = fixture.held_keys();
+    store.withdraw_and_shred("erase", subject(), None, 20).unwrap();
+    save_sqlite_store(&store, &fixture.paths).unwrap();
+
+    // Put back the state of a crash right after the ledger was written.
+    std::fs::write(&fixture.root, serde_json::to_vec(&before).unwrap()).unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let mut side = fixture.paths.keystore_db.clone().into_os_string();
+        side.push(suffix);
+        let _ = std::fs::remove_file(side);
+    }
+    std::fs::copy(fixture.backup().keystore_db, &fixture.paths.keystore_db).unwrap();
+
+    let recovered = fixture.load().unwrap();
+    assert!(recovered.decrypt_record("erase").is_err());
+    assert_ne!(fixture.held_keys(), before);
+    assert!(load_sqlite_store(&fixture.backup(), derive_kek(KEK)).is_err());
+}
+
+#[test]
+fn epoch_root_cannot_be_forgotten_or_taken_from_another_store() {
+    let (fixture, _) = EpochFixture::new("epoch-misuse", true);
+    let held = fixture.held_keys();
+    let without = SqlitePaths { epoch_root: None, ..fixture.paths.clone() };
+    assert!(matches!(
+        load_sqlite_store(&without, derive_kek(KEK)),
+        Err(StoreError::EpochRootRequired)
+    ));
+
+    let other = SqlitePaths::in_dir(fixture.dir.path().join("other")).with_epoch_root(&fixture.root);
+    assert!(matches!(
+        save_sqlite_store(&new_store(), &other),
+        Err(StoreError::EpochRootInUse)
+    ));
+    assert_eq!(fixture.held_keys(), held);
+}
+
+#[test]
+fn existing_store_can_adopt_an_epoch_root() {
+    let (fixture, mut store) = EpochFixture::new("epoch-adopt", false);
+    let upgraded = fixture.paths.clone().with_epoch_root(&fixture.root);
+    let loaded = load_sqlite_store(&upgraded, derive_kek(KEK)).unwrap();
+    save_sqlite_store(&loaded, &upgraded).unwrap();
+    assert!(load_sqlite_store(&upgraded, derive_kek(KEK)).unwrap().decrypt_record("keep").is_ok());
+    seal(&mut store, "x", (10, 900), &[]);
+    assert!(save_sqlite_store(&store, &fixture.paths).is_err(), "protection cannot be dropped");
 }

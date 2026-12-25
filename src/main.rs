@@ -38,6 +38,11 @@ struct Cli {
     #[arg(long, env = "ERASURE_SQLITE_DIR")]
     sqlite_dir: Option<PathBuf>,
 
+    /// Epoch key file that makes erased keys unrecoverable from old keystore backups.
+    /// Keep it on storage with no backups or snapshots. Losing it loses every record.
+    #[arg(long, env = "ERASURE_EPOCH_ROOT", requires = "sqlite_dir")]
+    epoch_root: Option<PathBuf>,
+
     /// Master KEK passphrase (or set ERASURE_KEK env var)
     #[arg(long, env = "ERASURE_KEK")]
     kek: Option<String>,
@@ -357,7 +362,10 @@ fn save_any(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let paths = cli.store_paths();
-    let sqlite_paths = cli.sqlite_dir.as_ref().map(SqlitePaths::in_dir);
+    let sqlite_paths = cli.sqlite_dir.as_ref().map(|dir| SqlitePaths {
+        epoch_root: cli.epoch_root.clone(),
+        ..SqlitePaths::in_dir(dir)
+    });
     let sqlite_ref = sqlite_paths.as_ref();
 
     match cli.command {
