@@ -13,6 +13,7 @@ use crate::attestation::{
     NegativeProof, ObligationBasis, PostShredVerification, SanitizationMethod,
 };
 use crate::mmr::{hash_leaf, MMRPosition, MMRProof, MerkleMountainRange};
+use crate::rekor::rekor_entry_matches;
 use crate::vault::{LawfulBasis, ShredReason, ShredTrigger};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +41,9 @@ pub struct TimestampAnchor {
     /// Sigstore Rekor entry UUID, if anchored to Rekor.
     #[serde(default)]
     pub rekor_uuid: Option<String>,
+    /// The log's reply, which holds the entry and its inclusion proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rekor_entry: Option<String>,
     /// Third-party attested timestamp parsed from the TSA response, if available.
     #[serde(default)]
     pub gen_time_unix: Option<u64>,
@@ -376,6 +380,15 @@ impl DispositionLedger {
 
     pub fn root_at(&self, leaf_count: u64) -> Option<[u8; 32]> {
         self.mmr.root_at(leaf_count)
+    }
+
+    /// The anchor already held for the current root in this Rekor log, which refuses repeats.
+    pub fn rekor_anchor_for_root(&self, rekor_url: &str) -> Option<TimestampAnchor> {
+        let root = self.root();
+        self.timestamp_anchors
+            .iter()
+            .find(|a| a.endpoint == rekor_url && a.anchored_root == root && rekor_entry_matches(a))
+            .cloned()
     }
 
     /// True if the anchor's root is one this ledger really had at that size.

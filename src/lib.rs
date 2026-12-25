@@ -11,6 +11,7 @@ pub mod erasure_state;
 pub mod kms;
 pub mod ledger;
 pub mod mmr;
+pub mod rekor;
 pub mod sqlite_store;
 pub mod store;
 pub mod timestamp;
@@ -47,8 +48,9 @@ pub use sqlite_store::{
 pub use store::{
     keystore_path_for, ledger_path_for, ErasureStore, SealPolicy, StoreError, StorePaths,
 };
+pub use rekor::anchor_rekor;
 pub use timestamp::{
-    anchor_rekor, anchor_rekor_v2, anchor_rfc3161, build_rfc3161_request, parse_generalized_time,
+    anchor_rfc3161, build_rfc3161_request, parse_generalized_time,
     parse_rfc3161_response, sha256_digest, verify_anchor_imprint, verify_rfc3161_token_digest,
     ParsedTsaResponse, TimestampError,
 };

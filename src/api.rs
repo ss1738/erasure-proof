@@ -29,7 +29,8 @@ use crate::kms::{HyokInfo, KekProvider, KekProviderKind};
 use crate::ledger::{DispositionCertificate, DispositionEvent, TimestampAnchor};
 use crate::sqlite_store::{save_sqlite_store, SqlitePaths};
 use crate::store::{ErasureStore, SealPolicy, StoreError, StorePaths};
-use crate::timestamp::{anchor_rekor, anchor_rekor_v2, anchor_rfc3161, verify_anchor_imprint};
+use crate::rekor::anchor_rekor;
+use crate::timestamp::{anchor_rfc3161, verify_anchor_imprint};
 use crate::vault::LawfulBasis;
 use crate::webhook::{dispatch_webhook, WebhookConfig, WebhookPayload};
 
@@ -842,60 +843,43 @@ async fn check_deadlines(
 struct AnchorRequest {
     tsa_url: Option<String>,
     rekor_url: Option<String>,
-    #[serde(default)]
-    rekor_v2: bool,
 }
 
+/// Anchor the current root with the service in the request, or else the configured one.
 async fn try_anchor_current(
     state: &AppState,
-    tsa_override: Option<String>,
-    rekor_override: Option<String>,
-    rekor_v2: bool,
+    request: AnchorRequest,
 ) -> Result<TimestampAnchor, ApiError> {
-    let (mmr_root, leaf_count) = {
+    let AnchorRequest { mut tsa_url, mut rekor_url } = request;
+    if tsa_url.is_none() && rekor_url.is_none() {
+        tsa_url = state.tsa_url.clone();
+        rekor_url = state.rekor_url.clone();
+    }
+    let (mmr_root, leaf_count, signing_key) = {
         let store = state
             .store
             .lock()
             .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        (store.ledger.root(), store.ledger.len() as u64)
+        if let (None, Some(url)) = (&tsa_url, &rekor_url) {
+            if let Some(anchor) = store.ledger.rekor_anchor_for_root(url) {
+                return Ok(anchor);
+            }
+        }
+        (store.ledger.root(), store.ledger.len() as u64, store.signing_key()?)
     };
     let now = unix_now();
-
-    let anchor = if let Some(url) = tsa_override {
-        anchor_rfc3161(&url, mmr_root, leaf_count, now)
-            .await
-            .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?
-    } else if let Some(url) = rekor_override {
-        if rekor_v2 || url.contains("log2025") || url.contains("/v2") {
-            anchor_rekor_v2(&url, mmr_root, leaf_count, None, None, now)
-                .await
-                .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?
-        } else {
-            anchor_rekor(&url, mmr_root, leaf_count, None, None, now)
-                .await
-                .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?
-        }
-    } else if let Some(url) = state.tsa_url.clone() {
-        anchor_rfc3161(&url, mmr_root, leaf_count, now)
-            .await
-            .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?
-    } else if let Some(url) = state.rekor_url.clone() {
-        if rekor_v2 || url.contains("log2025") || url.contains("/v2") {
-            anchor_rekor_v2(&url, mmr_root, leaf_count, None, None, now)
-                .await
-                .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?
-        } else {
-            anchor_rekor(&url, mmr_root, leaf_count, None, None, now)
-                .await
-                .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?
-        }
+    let anchor = if let Some(url) = tsa_url {
+        anchor_rfc3161(&url, mmr_root, leaf_count, now).await
+    } else if let Some(url) = rekor_url {
+        anchor_rekor(&url, &signing_key, mmr_root, leaf_count, now).await
     } else {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "no TSA or Rekor endpoint configured (pass tsa_url/rekor_url or set --tsa-url)"
                 .into(),
         ));
-    };
+    }
+    .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
 
     let mut store = state
         .store
@@ -911,7 +895,7 @@ async fn auto_anchor(state: &AppState) {
     if !state.auto_anchor {
         return;
     }
-    if let Err(ApiError(_, reason)) = try_anchor_current(state, None, None, false).await {
+    if let Err(ApiError(_, reason)) = try_anchor_current(state, AnchorRequest::default()).await {
         eprintln!("auto-anchor failed: {reason}");
     }
 }
@@ -921,7 +905,7 @@ async fn anchor_ledger(
     body: Option<Json<AnchorRequest>>,
 ) -> Result<Json<TimestampAnchor>, ApiError> {
     let req = body.map(|b| b.0).unwrap_or_default();
-    let anchor = try_anchor_current(&state, req.tsa_url, req.rekor_url, req.rekor_v2).await?;
+    let anchor = try_anchor_current(&state, req).await?;
     Ok(Json(anchor))
 }
 

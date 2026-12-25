@@ -1,4 +1,4 @@
-//! External verifiable timestamping (RFC 3161 TSA & Sigstore Rekor v2 batch anchor).
+//! RFC 3161 timestamping of the ledger root.
 //!
 //! Prevents server clock-backdating by batch-anchoring the BLAKE3 `mmr_root` to an
 //! independent third party. Uses a compact pure-Rust DER encoder/parser for RFC 3161
@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::ledger::{TimestampAnchor, TimestampProvider};
+use crate::rekor::rekor_entry_matches;
 
 /// OID `2.16.840.1.101.3.4.2.1` (id-sha256) in DER.
 const OID_SHA256_DER: &[u8] = &[
@@ -17,9 +18,9 @@ const OID_SHA256_DER: &[u8] = &[
 
 #[derive(Debug, Error)]
 pub enum TimestampError {
-    #[error("HTTP error contacting TSA/Rekor: {0}")]
+    #[error("HTTP error contacting the anchor service: {0}")]
     Http(String),
-    #[error("invalid RFC 3161 response: {0}")]
+    #[error("invalid response from the anchor service: {0}")]
     InvalidResponse(String),
     #[error("TSA rejected request with status code {0}")]
     RejectedStatus(u64),
@@ -254,8 +255,11 @@ pub fn verify_rfc3161_token_digest(
     }
 }
 
-/// Verify that a `TimestampAnchor`'s committed digest matches `SHA-256(anchored_root)`.
+/// Verify that the evidence saved with an anchor is for its `anchored_root`.
 pub fn verify_anchor_imprint(anchor: &TimestampAnchor) -> bool {
+    if anchor.provider == TimestampProvider::SigstoreRekor {
+        return rekor_entry_matches(anchor);
+    }
     match anchor.message_imprint_sha256 {
         Some(imprint) => imprint == sha256_digest(&anchor.anchored_root),
         None => anchor.provider == TimestampProvider::LocalClockUnverified,
@@ -314,145 +318,8 @@ pub async fn anchor_rfc3161(
         token_der_hex: Some(hex::encode(&resp_der)),
         rekor_log_index: None,
         rekor_uuid: None,
+        rekor_entry: None,
         gen_time_unix: parsed.gen_time_unix,
-        anchored_at_local: local_now,
-    })
-}
-
-/// Submit a signed `mmr_root` digest to Sigstore Rekor v2 (`HashedRekord` v0.0.2,
-/// e.g. `https://log2025-1.rekor.sigstore.dev`) with fallback support for v1.
-pub async fn anchor_rekor_v2(
-    rekor_url: &str,
-    mmr_root: [u8; 32],
-    leaf_count: u64,
-    controller_pubkey_b64: Option<&str>,
-    signature_b64: Option<&str>,
-    local_now: u64,
-) -> Result<TimestampAnchor, TimestampError> {
-    let digest = sha256_digest(&mmr_root);
-    let url = format!("{}/api/v2/log/entries", rekor_url.trim_end_matches('/'));
-    let body = serde_json::json!({
-        "hashedRekordRequestV0_0_2": {
-            "digest": hex::encode(digest),
-            "signature": {
-                "content": signature_b64.unwrap_or(""),
-                "verifier": {
-                    "publicKey": {
-                        "rawBytes": controller_pubkey_b64.unwrap_or("")
-                    },
-                    "keyDetails": "PKIX_ED25519"
-                }
-            }
-        }
-    });
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| TimestampError::Http(e.to_string()))?;
-    let resp = client
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| TimestampError::Http(e.to_string()))?;
-    if !resp.status().is_success() {
-        return Err(TimestampError::Http(format!(
-            "Rekor v2 returned HTTP {}",
-            resp.status()
-        )));
-    }
-    let json: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| TimestampError::InvalidResponse(e.to_string()))?;
-    let log_index = json["logIndex"].as_u64();
-    let rekor_uuid = json["uuid"]
-        .as_str()
-        .or_else(|| json["logId"]["keyId"].as_str())
-        .map(ToOwned::to_owned);
-
-    Ok(TimestampAnchor {
-        provider: TimestampProvider::SigstoreRekor,
-        endpoint: rekor_url.to_string(),
-        anchored_root: mmr_root,
-        anchored_leaf_count: leaf_count,
-        message_imprint_sha256: Some(digest),
-        token_der_hex: None,
-        rekor_log_index: log_index,
-        rekor_uuid,
-        gen_time_unix: None,
-        anchored_at_local: local_now,
-    })
-}
-
-/// Submit a signed `mmr_root` digest to Sigstore Rekor (`hashedrekord`).
-pub async fn anchor_rekor(
-    rekor_url: &str,
-    mmr_root: [u8; 32],
-    leaf_count: u64,
-    controller_pubkey_spki_b64: Option<&str>,
-    signature_b64: Option<&str>,
-    local_now: u64,
-) -> Result<TimestampAnchor, TimestampError> {
-    let digest = sha256_digest(&mmr_root);
-    let url = format!("{}/api/v1/log/entries", rekor_url.trim_end_matches('/'));
-    let body = serde_json::json!({
-        "apiVersion": "0.0.1",
-        "kind": "hashedrekord",
-        "spec": {
-            "data": {
-                "hash": {
-                    "algorithm": "sha256",
-                    "value": hex::encode(digest)
-                }
-            },
-            "signature": {
-                "content": signature_b64.unwrap_or(""),
-                "publicKey": {
-                    "content": controller_pubkey_spki_b64.unwrap_or("")
-                }
-            }
-        }
-    });
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| TimestampError::Http(e.to_string()))?;
-    let resp = client
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| TimestampError::Http(e.to_string()))?;
-    if !resp.status().is_success() {
-        return Err(TimestampError::Http(format!(
-            "Rekor returned HTTP {}",
-            resp.status()
-        )));
-    }
-    let json: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| TimestampError::InvalidResponse(e.to_string()))?;
-    let (uuid, entry) = json
-        .as_object()
-        .and_then(|m| m.iter().next())
-        .ok_or_else(|| TimestampError::InvalidResponse("empty Rekor entry map".into()))?;
-    let log_index = entry["logIndex"].as_u64();
-    let gen_time_unix = entry["integratedTime"].as_u64();
-
-    Ok(TimestampAnchor {
-        provider: TimestampProvider::SigstoreRekor,
-        endpoint: rekor_url.to_string(),
-        anchored_root: mmr_root,
-        anchored_leaf_count: leaf_count,
-        message_imprint_sha256: Some(digest),
-        token_der_hex: None,
-        rekor_log_index: log_index,
-        rekor_uuid: Some(uuid.clone()),
-        gen_time_unix,
         anchored_at_local: local_now,
     })
 }

@@ -354,12 +354,19 @@ async fn rfc3161_rekor_v2_webhook_and_subject_signature_positive_path() {
         }),
     );
 
-    // Mock Rekor v2 endpoint
+    // Mock Rekor v2 endpoint. Signature checks are covered in regression_tests.rs.
     let rekor_app = Router::new().route(
         "/api/v2/log/entries",
         post(|Json(body): Json<serde_json::Value>| async move {
-            assert!(body.get("hashedRekordRequestV0_0_2").is_some());
-            Json(serde_json::json!({ "logIndex": 42, "uuid": "rekor-v2-entry-42" }))
+            let entry = serde_json::json!({
+                "spec": { "hashedRekordV002": {
+                    "data": { "digest": body["hashedRekordRequestV002"]["digest"] }
+                } }
+            });
+            Json(serde_json::json!({
+                "logIndex": "42",
+                "canonicalizedBody": B64.encode(entry.to_string())
+            }))
         }),
     );
 
@@ -500,11 +507,11 @@ async fn rfc3161_rekor_v2_webhook_and_subject_signature_positive_path() {
         "POST",
         "/anchor",
         Some("tok"),
-        Some(&format!(r#"{{"rekor_url":"http://{rk_addr}","rekor_v2":true}}"#)),
+        Some(&format!(r#"{{"rekor_url":"http://{rk_addr}"}}"#)),
     )
     .await;
     assert_eq!(st, 200);
-    assert!(body.contains("rekor-v2-entry-42"));
+    assert!(body.contains(r#""rekor_log_index":42"#));
 
     // Verify /anchors lists both & HTML certificate shows RFC 3161 anchor
     let (st, body) = send_http(addr, "GET", "/anchors", Some("tok"), None).await;

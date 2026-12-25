@@ -84,6 +84,14 @@ pub fn verify_bundle(
     report.not_checked.push(
         "timestamp authority signatures: use `openssl ts -verify` with the authority's certificate".into(),
     );
+    for entry in &bundle.timestamp_anchors {
+        if let Some(index) = entry.anchor.rekor_log_index {
+            report.not_checked.push(format!(
+                "that {} really holds entry {index}: look it up there",
+                entry.anchor.endpoint
+            ));
+        }
+    }
     report.not_checked.push(
         "copies of keys or plaintext made outside this system, which no log can reveal".into(),
     );

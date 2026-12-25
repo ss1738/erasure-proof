@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand, ValueEnum};
 use erasure_proof::bundle_verify::verify_bundle;
 use erasure_proof::{
-    anchor_rekor, anchor_rekor_v2, anchor_rfc3161, build_evidence_bundle, derive_kek,
+    anchor_rekor, anchor_rfc3161, build_evidence_bundle, derive_kek,
     AuditorEvidenceBundle,
     load_sqlite_audit_ledger, load_sqlite_store, parse_operator_tokens, render_bundle_html,
     router, save_sqlite_store, verify_rfc3161_token_digest, AppState, AwsKmsProvider,
@@ -593,19 +593,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Anchor { tsa_url, rekor_url } => {
             let kek = require_kek(cli.kek)?;
             let mut store = load_any(&paths, sqlite_ref, kek)?;
+            if let (None, Some(url)) = (&tsa_url, &rekor_url) {
+                if let Some(anchor) = store.ledger.rekor_anchor_for_root(url) {
+                    println!("{}", serde_json::to_string_pretty(&anchor)?);
+                    return Ok(());
+                }
+            }
             let root = store.ledger.root();
             let count = store.ledger.len() as u64;
+            let signing_key = store.signing_key()?;
             let now = unix_now();
             let rt = tokio::runtime::Runtime::new()?;
             let anchor = rt.block_on(async move {
                 if let Some(url) = tsa_url {
                     anchor_rfc3161(&url, root, count, now).await
                 } else if let Some(url) = rekor_url {
-                    if url.contains("log2025") || url.contains("/v2") {
-                        anchor_rekor_v2(&url, root, count, None, None, now).await
-                    } else {
-                        anchor_rekor(&url, root, count, None, None, now).await
-                    }
+                    anchor_rekor(&url, &signing_key, root, count, now).await
                 } else {
                     Err(erasure_proof::TimestampError::Http(
                         "pass --tsa-url or --rekor-url".into(),

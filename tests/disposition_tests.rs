@@ -537,6 +537,7 @@ fn rfc3161_request_and_response_parser_verify_imprint_and_time() {
         token_der_hex: None,
         rekor_log_index: None,
         rekor_uuid: None,
+        rekor_entry: None,
         gen_time_unix: parsed.gen_time_unix,
         anchored_at_local: 100,
     };

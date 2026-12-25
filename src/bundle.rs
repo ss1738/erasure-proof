@@ -110,7 +110,7 @@ fn is_external_anchor(anchor: &TimestampAnchor) -> bool {
             verify_rfc3161_token_digest(token, &anchor.anchored_root).is_ok()
         }),
         TimestampProvider::SigstoreRekor => {
-            anchor.rekor_log_index.is_some() && verify_anchor_imprint(anchor)
+            verify_anchor_imprint(anchor)
         }
         TimestampProvider::LocalClockUnverified => false,
     }

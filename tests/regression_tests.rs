@@ -3,9 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use axum::{routing::post, Router};
+use axum::{routing::post, Json, Router};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use erasure_proof::{
-    anchor_rfc3161, build_evidence_bundle, derive_kek, load_sqlite_audit_ledger, load_sqlite_store,
+    anchor_rekor, anchor_rfc3161, build_evidence_bundle, derive_kek, load_sqlite_audit_ledger,
+    load_sqlite_store, verify_anchor_imprint,
     router, save_sqlite_store, sha256_digest, sign_aws_sigv4_with_token, AppState,
     AuditorEvidenceBundle, DispositionCertificate, DispositionEvent, DispositionLedger, ErasureStore,
     MerkleMountainRange, SealPolicy,
@@ -250,6 +252,7 @@ fn anchor(provider: TimestampProvider, root: [u8; 32], leaves: u64) -> Timestamp
         token_der_hex: None,
         rekor_log_index: None,
         rekor_uuid: None,
+        rekor_entry: None,
         gen_time_unix: None,
         anchored_at_local: 1,
     }
@@ -992,4 +995,151 @@ fn single_ticket_bundle_says_what_it_cannot_show() {
     let report = verify_bundle(&bundle, None, None);
     assert!(report.passed(), "{:?}", report.problems);
     assert!(report.not_checked.iter().any(|n| n.contains("single-ticket")));
+}
+
+// ---- Rekor ----
+
+/// Check a request as Rekor does: the key and signature must verify over the digest alone.
+fn rekor_accepts(digest_len: usize, signature: &[u8], spki: &[u8], root: [u8; 32]) -> bool {
+    use ed25519_dalek::{Digest, Sha512, Signature, VerifyingKey};
+    let key = VerifyingKey::from_bytes(spki[12..].try_into().unwrap()).unwrap();
+    let signature = Signature::from_slice(signature).unwrap();
+    digest_len == 64
+        && key
+            .verify_prehashed(Sha512::new_with_prefix(root), None, &signature)
+            .is_ok()
+}
+
+async fn serve_mock(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+fn b64(value: &serde_json::Value) -> Vec<u8> {
+    B64.decode(value.as_str().unwrap()).unwrap()
+}
+
+const ROOT: [u8; 32] = [9; 32];
+
+#[tokio::test]
+async fn rekor_v2_gets_a_verifiable_signature_and_the_entry_is_kept() {
+    let app = Router::new().route(
+        "/api/v2/log/entries",
+        post(|Json(body): Json<serde_json::Value>| async move {
+            let request = &body["hashedRekordRequestV002"];
+            let verifier = &request["signature"]["verifier"];
+            assert_eq!(verifier["keyDetails"], "PKIX_ED25519_PH");
+            assert!(rekor_accepts(
+                b64(&request["digest"]).len(),
+                &b64(&request["signature"]["content"]),
+                &b64(&verifier["publicKey"]["rawBytes"]),
+                ROOT,
+            ));
+            let entry = serde_json::json!({
+                "spec": { "hashedRekordV002": { "data": { "digest": request["digest"] } } }
+            });
+            Json(serde_json::json!({
+                "logIndex": "7",
+                "integratedTime": "0",
+                "canonicalizedBody": B64.encode(entry.to_string())
+            }))
+        }),
+    );
+    let key = new_store().signing_key().unwrap();
+    let mut anchor = anchor_rekor(&serve_mock(app).await, &key, ROOT, 1, 5).await.unwrap();
+    assert_eq!(anchor.rekor_log_index, Some(7));
+    assert_eq!(anchor.gen_time_unix, None, "a v2 log states no time");
+    assert!(verify_anchor_imprint(&anchor));
+
+    anchor.anchored_root = [1; 32];
+    assert!(!verify_anchor_imprint(&anchor), "entry is for another root");
+    anchor.anchored_root = ROOT;
+    anchor.rekor_entry = None;
+    assert!(!verify_anchor_imprint(&anchor), "a bare index proves nothing");
+}
+
+#[tokio::test]
+async fn rekor_v1_is_used_when_v2_is_missing_and_a_repeat_finds_the_first_entry() {
+    use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get};
+    use std::sync::{Arc, Mutex};
+    type Log = Arc<Mutex<Option<serde_json::Value>>>;
+
+    async fn add(State(log): State<Log>, Json(body): Json<serde_json::Value>) -> impl IntoResponse {
+        let spec = &body["spec"];
+        assert_eq!(spec["data"]["hash"]["algorithm"], "sha512");
+        let pem = String::from_utf8(b64(&spec["signature"]["publicKey"]["content"])).unwrap();
+        assert!(rekor_accepts(
+            hex::decode(spec["data"]["hash"]["value"].as_str().unwrap()).unwrap().len(),
+            &b64(&spec["signature"]["content"]),
+            &B64.decode(pem.lines().nth(1).unwrap()).unwrap(),
+            ROOT,
+        ));
+        let mut log = log.lock().unwrap();
+        if log.is_some() {
+            let location = [("location", "/api/v1/log/entries/abc")];
+            return (StatusCode::CONFLICT, location).into_response();
+        }
+        let entry = serde_json::json!({ "abc": {
+            "logIndex": 3, "integratedTime": 1000, "body": B64.encode(body.to_string())
+        } });
+        *log = Some(entry.clone());
+        (StatusCode::CREATED, Json(entry)).into_response()
+    }
+    async fn read(State(log): State<Log>) -> Json<serde_json::Value> {
+        Json(log.lock().unwrap().clone().unwrap())
+    }
+    let app = Router::new()
+        .route("/api/v1/log/entries", post(add))
+        .route("/api/v1/log/entries/abc", get(read))
+        .with_state(Log::default());
+    let url = serve_mock(app).await;
+    let key = new_store().signing_key().unwrap();
+    for _ in 0..2 {
+        let anchor = anchor_rekor(&url, &key, ROOT, 1, 5).await.unwrap();
+        assert_eq!(anchor.rekor_uuid.as_deref(), Some("abc"));
+        assert_eq!((anchor.rekor_log_index, anchor.gen_time_unix), (Some(3), Some(1000)));
+        assert!(verify_anchor_imprint(&anchor));
+    }
+}
+
+#[tokio::test]
+async fn rekor_reply_for_another_root_is_refused() {
+    let app = Router::new().route(
+        "/api/v2/log/entries",
+        post(|| async {
+            let entry = serde_json::json!({
+                "spec": { "hashedRekordV002": { "data": { "digest": B64.encode([0u8; 64]) } } }
+            });
+            Json(serde_json::json!({
+                "logIndex": "7", "canonicalizedBody": B64.encode(entry.to_string())
+            }))
+        }),
+    );
+    let key = new_store().signing_key().unwrap();
+    assert!(anchor_rekor(&serve_mock(app).await, &key, ROOT, 1, 5).await.is_err());
+}
+
+#[tokio::test]
+async fn an_unchanged_ledger_is_not_sent_to_rekor_twice() {
+    let mut store = new_store();
+    seal(&mut store, "a", (10, 900), &[]);
+    let url = "https://log.example";
+    assert!(store.ledger.rekor_anchor_for_root(url).is_none());
+    let mut saved = anchor(TimestampProvider::SigstoreRekor, store.ledger.root(), 1);
+    saved.endpoint = url.into();
+    store.ledger.record_anchor(saved.clone());
+    assert_eq!(store.ledger.rekor_anchor_for_root(url), None, "no saved entry");
+    let digest = <ed25519_dalek::Sha512 as ed25519_dalek::Digest>::digest(saved.anchored_root);
+    let body = serde_json::json!({ "spec": { "data": { "hash": { "value": hex::encode(digest) } } } });
+    saved.rekor_log_index = Some(3);
+    saved.rekor_entry = Some(
+        serde_json::json!({ "abc": { "logIndex": 3, "body": B64.encode(body.to_string()) } }).to_string(),
+    );
+    store.ledger.record_anchor(saved.clone());
+    assert_eq!(store.ledger.rekor_anchor_for_root(url), Some(saved));
+    assert_eq!(store.ledger.rekor_anchor_for_root("https://other.example"), None);
+    seal(&mut store, "b", (10, 900), &[]);
+    assert_eq!(store.ledger.rekor_anchor_for_root(url), None, "the root moved on");
 }

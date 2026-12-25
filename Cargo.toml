@@ -10,7 +10,7 @@ axum = "0.8"
 base64 = "0.22"
 blake3 = "1"
 clap = { version = "4", features = ["derive", "env"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "2", features = ["digest", "rand_core"] }
 hex = "0.4"
 hmac = "0.12"
 rand = "0.8"
