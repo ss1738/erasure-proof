@@ -33,6 +33,14 @@ User requests deletion / TTL expires
 
 A certificate proves that this keystore recorded the destruction of a record's key, at a position in the ledger that a third-party timestamp can fix in time. It does not prove that nobody copied the key or the plaintext beforehand, and it says nothing about data that was never sealed here. No software can prove those things.
 
+## Checking a bundle without trusting the operator
+
+```bash
+erasure-proof verify-bundle --bundle november.json --pubkey <controller key> --previous october.json
+```
+
+This needs no access to the store. It rebuilds the ledger from the bundle, recomputes the totals and checks, and lists what it could not establish. Keep each bundle you receive: `--previous` shows whether the operator rewrote history since. Get the controller key from the operator separately, not from the bundle.
+
 ## Making old backups useless
 
 By default, a keystore backup taken before an erasure, together with the master key, can still decrypt the erased record. With SQLite storage, `--epoch-root` closes that gap:
