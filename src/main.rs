@@ -8,7 +8,7 @@ use erasure_proof::{
     anchor_rekor, anchor_rekor_v2, anchor_rfc3161, build_evidence_bundle, derive_kek,
     load_sqlite_audit_ledger, load_sqlite_store, parse_operator_tokens, render_bundle_html,
     router, save_sqlite_store, verify_rfc3161_token_digest, AppState, AwsKmsProvider,
-    DispositionCertificate, ErasureStore, KekProvider, LawfulBasis, LocalKekProvider,
+    DispositionCertificate, DispositionEvent, ErasureStore, KekProvider, LawfulBasis, LocalKekProvider,
     ObligationBasis, SealPolicy, SqlitePaths, StorePaths, VaultTransitProvider, WebhookConfig,
 };
 
@@ -149,6 +149,9 @@ enum Commands {
     Decrypt {
         #[arg(long)]
         id: String,
+        /// Read the record under this legal hold (the access is written to the ledger)
+        #[arg(long)]
+        hold_id: Option<String>,
     },
     /// Withdraw consent & crypto-shred the DEK, issuing a signed NIST 800-88 Rev. 2 cert
     Withdraw {
@@ -171,6 +174,23 @@ enum Commands {
         requester: String,
         #[arg(long)]
         dsar_ticket: Option<String>,
+        /// Days to complete the erasure (default depends on the obligation basis)
+        #[arg(long)]
+        due_in_days: Option<u32>,
+    },
+    /// Place a legal hold: the key cannot be destroyed until it is released
+    PlaceHold {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        hold_id: String,
+    },
+    /// Release a legal hold, completing any erasure that was waiting for it
+    ReleaseHold {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        hold_id: String,
     },
     /// Dual-control step 2: distinct approver authorizes DEK destruction
     ApproveShred {
@@ -404,10 +424,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 hex::encode(store.ledger.root())
             );
         }
-        Commands::Decrypt { id } => {
+        Commands::Decrypt { id, hold_id } => {
             let kek = require_kek(cli.kek)?;
-            let store = load_any(&paths, sqlite_ref, kek)?;
-            store.ensure_within_retention(&id, unix_now())?;
+            let mut store = load_any(&paths, sqlite_ref, kek)?;
+            if let Some(hold_id) = hold_id {
+                store.record_hold_access(&id, &hold_id, unix_now())?;
+                save_any(&store, &paths, sqlite_ref)?;
+            } else {
+                store.ensure_within_retention(&id, unix_now())?;
+            }
             let pt = store.decrypt_record(&id)?;
             println!("{}", String::from_utf8_lossy(&pt));
         }
@@ -434,23 +459,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 println!("{json}");
             }
+            let deferred = matches!(cert.event, DispositionEvent::ErasureDeferred { .. });
             eprintln!(
-                "shredded DEK for vault={} (+{} derived) | root={}",
+                "{} vault={} (+{} derived) | root={}",
+                if deferred {
+                    "erasure deferred by legal hold, key NOT destroyed:"
+                } else {
+                    "shredded DEK for"
+                },
                 id,
                 cascaded.len(),
                 hex::encode(store.ledger.root())
             );
         }
+        Commands::PlaceHold { id, hold_id } => {
+            let kek = require_kek(cli.kek)?;
+            let mut store = load_any(&paths, sqlite_ref, kek)?;
+            store.place_hold(&id, &hold_id, unix_now())?;
+            save_any(&store, &paths, sqlite_ref)?;
+            println!("hold {hold_id} placed on vault={id}");
+        }
+        Commands::ReleaseHold { id, hold_id } => {
+            let kek = require_kek(cli.kek)?;
+            let mut store = load_any(&paths, sqlite_ref, kek)?;
+            let cert = store.release_hold(&id, &hold_id, unix_now())?;
+            save_any(&store, &paths, sqlite_ref)?;
+            println!("hold {hold_id} released on vault={id}");
+            if let Some(cert) = cert {
+                println!("{}", serde_json::to_string_pretty(&cert)?);
+                eprintln!("waiting erasure completed: shredded DEK for vault={id}");
+            }
+        }
         Commands::RequestShred {
             id,
             requester,
             dsar_ticket,
+            due_in_days,
         } => {
             let kek = require_kek(cli.kek)?;
             let mut store = load_any(&paths, sqlite_ref, kek)?;
-            store.request_shred(&id, subject_hash(&requester), dsar_ticket, unix_now())?;
+            let due_at = store.request_shred_within(
+                &id,
+                subject_hash(&requester),
+                dsar_ticket,
+                unix_now(),
+                due_in_days,
+            )?;
             save_any(&store, &paths, sqlite_ref)?;
-            println!("pending_approval vault={id} requester={requester}");
+            println!("pending_approval vault={id} requester={requester} due_at={due_at}");
         }
         Commands::ApproveShred {
             id,
@@ -473,7 +529,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::CancelShred { id } => {
             let kek = require_kek(cli.kek)?;
             let mut store = load_any(&paths, sqlite_ref, kek)?;
-            store.cancel_shred(&id)?;
+            store.cancel_shred(&id, unix_now())?;
             save_any(&store, &paths, sqlite_ref)?;
             println!("cancelled pending shred for vault={id}");
         }

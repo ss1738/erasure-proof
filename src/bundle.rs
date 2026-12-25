@@ -8,11 +8,12 @@
 //! - California Delete Act / DROP (45-day SLA & 2028 audit readiness)
 //! - India DPDP Rules 2025 (1-year minimum erasure-log retention)
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 
+use crate::erasure_state::ErasureState;
 use crate::ledger::{
     DispositionCertificate, DispositionEvent, DispositionLedger, TimestampAnchor, TimestampProvider,
 };
@@ -102,16 +103,6 @@ impl AuditorEvidenceBundle {
     }
 }
 
-fn event_matches_ticket(event: &DispositionEvent, filter: &str) -> bool {
-    match event {
-        DispositionEvent::ShredTriggered { dsar_ticket_id, .. }
-        | DispositionEvent::ErasureAttested { dsar_ticket_id, .. } => {
-            dsar_ticket_id.as_deref() == Some(filter)
-        }
-        _ => false,
-    }
-}
-
 /// True if the anchor carries third-party evidence for its root, not just our own clock.
 fn is_external_anchor(anchor: &TimestampAnchor) -> bool {
     match anchor.provider {
@@ -125,15 +116,21 @@ fn is_external_anchor(anchor: &TimestampAnchor) -> bool {
     }
 }
 
-/// Vaults whose retention ended by `now` with no shred on record.
-fn overdue_vaults(ledger: &DispositionLedger, now: u64) -> usize {
-    let shredded = ledger.shredded_vault_ids();
+/// Vaults whose retention ended by `now` with no shred and no legal hold on record.
+fn overdue_vaults(
+    ledger: &DispositionLedger,
+    states: &BTreeMap<String, ErasureState>,
+    now: u64,
+) -> usize {
     ledger
         .events()
         .iter()
         .filter(|(event, _)| {
             matches!(event, DispositionEvent::VaultSealed { vault_id, expires_at, .. }
-                if *expires_at <= now && !shredded.contains(vault_id))
+                if *expires_at <= now
+                    && !states
+                        .get(vault_id)
+                        .is_some_and(|s| s.shredded || !s.active_holds.is_empty()))
         })
         .count()
 }
@@ -161,7 +158,7 @@ pub fn build_evidence_bundle(
 
     for (idx, (event, _)) in ledger.events().iter().enumerate() {
         if let Some(ref ticket) = dsar_ticket_filter {
-            if !event_matches_ticket(event, ticket) {
+            if event.dsar_ticket_id() != Some(ticket.as_str()) {
                 continue;
             }
         }
@@ -204,6 +201,7 @@ pub fn build_evidence_bundle(
                 }
             }
             DispositionEvent::ObligationMissed(_) => obligations_missed += 1,
+            _ => {}
         }
 
         let cert = match signing_key {
@@ -246,7 +244,14 @@ pub fn build_evidence_bundle(
 
     // A ticket that matches nothing is absence of evidence, not a pass.
     let has_evidence = dsar_ticket_filter.is_none() || !certificates.is_empty();
-    let overdue = overdue_vaults(ledger, generated_at);
+    let states = ledger.erasure_states();
+    let overdue = overdue_vaults(ledger, &states, generated_at);
+    // Late requests the operator's sweep has not admitted to.
+    let unrecorded_misses = states
+        .iter()
+        .filter(|(id, state)| state.unrecorded_miss(id, generated_at).is_some())
+        .count();
+    let held = states.values().filter(|s| s.deferred.is_some()).count();
 
     let compliance_checks = vec![
         ComplianceFrameworkCheck {
@@ -281,9 +286,12 @@ pub fn build_evidence_bundle(
         ComplianceFrameworkCheck {
             framework: "CA DROP / India DPDP SLA Visibility".into(),
             requirement: "Append-only zero-PII ledger tracking missed obligations (NegativeProof)".into(),
-            satisfied: has_evidence && obligations_missed == 0 && overdue == 0,
+            satisfied: has_evidence
+                && obligations_missed == 0
+                && unrecorded_misses == 0
+                && overdue == 0,
             detail: format!(
-                "{obligations_missed} lapsed un-attested obligations recorded, {overdue} vaults past retention but not shredded (whole ledger)"
+                "{obligations_missed} missed deadlines recorded; whole ledger: {unrecorded_misses} late requests not recorded as missed, {overdue} vaults past retention but not shredded, {held} erasures deferred by legal hold"
             ),
         },
     ];

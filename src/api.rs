@@ -122,6 +122,8 @@ pub fn router(state: AppState) -> Router {
         .route("/vaults/{id}/request-shred", post(request_shred))
         .route("/vaults/{id}/approve-shred", post(approve_shred))
         .route("/vaults/{id}/cancel-shred", post(cancel_shred))
+        .route("/vaults/{id}/hold", post(place_hold))
+        .route("/vaults/{id}/release-hold", post(release_hold))
         .route("/deadlines/check", post(check_deadlines))
         .route("/anchor", post(anchor_ledger))
         .route("/anchors", get(list_anchors))
@@ -198,9 +200,12 @@ impl From<StoreError> for ApiError {
             StoreError::Crypto(CryptoShredError::KeyShredded) => {
                 ApiError(StatusCode::GONE, err.to_string())
             }
-            StoreError::KeystoreMissing | StoreError::RetentionExpired(_) => {
-                ApiError(StatusCode::GONE, err.to_string())
-            }
+            StoreError::KeystoreMissing
+            | StoreError::RetentionExpired(_)
+            | StoreError::ErasurePending(_)
+            | StoreError::AlreadyShredded(_) => ApiError(StatusCode::GONE, err.to_string()),
+            StoreError::HoldNotFound(..) => ApiError(StatusCode::NOT_FOUND, err.to_string()),
+            StoreError::InvalidHoldId => ApiError(StatusCode::BAD_REQUEST, err.to_string()),
             StoreError::VaultIdInUse(_) | StoreError::LedgerConflict => {
                 ApiError(StatusCode::CONFLICT, err.to_string())
             }
@@ -244,11 +249,11 @@ fn verify_subject_signature(
 }
 
 fn emit_cert_webhook(state: &AppState, event_type: &str, cert: &DispositionCertificate) {
-    let dsar_ticket_id = match &cert.event {
-        DispositionEvent::ShredTriggered { dsar_ticket_id, .. }
-        | DispositionEvent::ErasureAttested { dsar_ticket_id, .. } => dsar_ticket_id.clone(),
-        _ => None,
+    let event_type = match cert.event {
+        DispositionEvent::ErasureDeferred { .. } => "on_erasure_deferred",
+        _ => event_type,
     };
+    let dsar_ticket_id = cert.event.dsar_ticket_id().map(str::to_string);
     dispatch_webhook(
         state.webhook.clone(),
         WebhookPayload {
@@ -495,16 +500,84 @@ struct DecryptResponse {
     data: String,
 }
 
-async fn decrypt_vault(
+#[derive(Deserialize)]
+struct DecryptQuery {
+    /// Read the record under this legal hold. The access is written to the ledger.
+    hold_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HoldRequest {
+    hold_id: String,
+}
+
+async fn place_hold(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<DecryptResponse>, ApiError> {
-    let (payload, wrapped_dek) = {
-        let store = state
+    Json(req): Json<HoldRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut store = state
+        .store
+        .lock()
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+    store.place_hold(&id, &req.hold_id, unix_now())?;
+    persist_store(&state, &store)?;
+    Ok(Json(serde_json::json!({
+        "vault_id": id,
+        "active_holds": store.ledger.erasure_state(&id).active_holds,
+    })))
+}
+
+async fn release_hold(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<HoldRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (certificate, active_holds) = {
+        let mut store = state
             .store
             .lock()
             .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-        store.ensure_within_retention(&id, unix_now())?;
+        let certificate = store.release_hold(&id, &req.hold_id, unix_now())?;
+        persist_store(&state, &store)?;
+        (certificate, store.ledger.erasure_state(&id).active_holds)
+    };
+    if let Some(cert) = &certificate {
+        auto_anchor(&state).await;
+        emit_cert_webhook(&state, "on_shred_triggered", cert);
+    }
+    Ok(Json(serde_json::json!({
+        "vault_id": id,
+        "active_holds": active_holds,
+        "certificate": certificate,
+    })))
+}
+
+/// 200 once the key is destroyed, 202 if a legal hold is delaying it.
+fn erasure_response(cert: DispositionCertificate) -> (StatusCode, Json<DispositionCertificate>) {
+    let status = match cert.event {
+        DispositionEvent::ErasureDeferred { .. } => StatusCode::ACCEPTED,
+        _ => StatusCode::OK,
+    };
+    (status, Json(cert))
+}
+
+async fn decrypt_vault(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<DecryptQuery>,
+) -> Result<Json<DecryptResponse>, ApiError> {
+    let (payload, wrapped_dek) = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        if let Some(hold_id) = &query.hold_id {
+            store.record_hold_access(&id, hold_id, unix_now())?;
+            persist_store(&state, &store)?;
+        } else {
+            store.ensure_within_retention(&id, unix_now())?;
+        }
         store.get_payload_and_wrapped_dek(&id)?
     };
     // Records sealed before an external KMS was enabled are still wrapped locally.
@@ -556,7 +629,7 @@ async fn withdraw_vault(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<WithdrawRequest>,
-) -> Result<Json<DispositionCertificate>, ApiError> {
+) -> Result<(StatusCode, Json<DispositionCertificate>), ApiError> {
     let verified_subject_pk = match (&req.subject_pubkey, &req.signature) {
         (Some(pk), Some(sig)) => {
             let msg = format!(
@@ -598,13 +671,15 @@ async fn withdraw_vault(
     for child_cert in &cascaded {
         emit_cert_webhook(&state, "on_shred_triggered", child_cert);
     }
-    Ok(Json(cert))
+    Ok(erasure_response(cert))
 }
 
 #[derive(Deserialize)]
 struct RequestShredPayload {
     requester: Option<String>,
     dsar_ticket_id: Option<String>,
+    /// Days to complete the erasure; defaults by the vault's obligation basis.
+    due_in_days: Option<u32>,
 }
 
 async fn request_shred(
@@ -637,13 +712,20 @@ async fn request_shred(
         .store
         .lock()
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-    store.request_shred(&id, requester_hash, req.dsar_ticket_id.clone(), unix_now())?;
+    let due_at = store.request_shred_within(
+        &id,
+        requester_hash,
+        req.dsar_ticket_id.clone(),
+        unix_now(),
+        req.due_in_days,
+    )?;
     persist_store(&state, &store)?;
     Ok(Json(serde_json::json!({
         "status": "pending_approval",
         "vault_id": id,
         "requested_by": requester_label,
         "dsar_ticket_id": req.dsar_ticket_id,
+        "due_at": due_at,
     })))
 }
 
@@ -655,7 +737,7 @@ async fn cancel_shred(
         .store
         .lock()
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-    let cancelled = store.cancel_shred(&id)?;
+    let cancelled = store.cancel_shred(&id, unix_now())?;
     persist_store(&state, &store)?;
     Ok(Json(serde_json::json!({
         "status": "cancelled",
@@ -674,7 +756,7 @@ async fn approve_shred(
     Path(id): Path<String>,
     op: Option<Extension<AuthenticatedOperator>>,
     Json(req): Json<ApproveShredPayload>,
-) -> Result<Json<DispositionCertificate>, ApiError> {
+) -> Result<(StatusCode, Json<DispositionCertificate>), ApiError> {
     let approver_hash = if let Some(Extension(auth_op)) = op {
         if let Some(body_name) = req.approver.as_deref() {
             if body_name != auth_op.name {
@@ -712,7 +794,7 @@ async fn approve_shred(
     for child_cert in &cascaded {
         emit_cert_webhook(&state, "on_shred_triggered", child_cert);
     }
-    Ok(Json(cert))
+    Ok(erasure_response(cert))
 }
 
 #[derive(Deserialize)]
@@ -747,7 +829,7 @@ async fn check_deadlines(
             DispositionEvent::ObligationMissed(_) => {
                 emit_cert_webhook(&state, "on_obligation_missed", cert)
             }
-            DispositionEvent::ErasureAttested { .. } => {
+            DispositionEvent::ErasureAttested { .. } | DispositionEvent::ErasureDeferred { .. } => {
                 emit_cert_webhook(&state, "on_shred_triggered", cert)
             }
             _ => {}
@@ -1082,7 +1164,65 @@ pub fn render_certificate_html(cert: &DispositionCertificate) -> String {
                 neg.detected_at
             ),
         ),
+        DispositionEvent::ErasureRequested {
+            vault_id,
+            obligation_basis,
+            requested_at,
+            due_at,
+            ..
+        } => (
+            "Erasure Requested",
+            format!(
+                "Erasure of vault `{vault_id}` requested at epoch {requested_at} under {}, due by epoch {due_at}.",
+                obligation_basis.label()
+            ),
+        ),
+        DispositionEvent::ErasureRequestCancelled {
+            vault_id,
+            cancelled_at,
+            ..
+        } => (
+            "Erasure Request Cancelled",
+            format!("Request for vault `{vault_id}` cancelled at epoch {cancelled_at}."),
+        ),
+        DispositionEvent::HoldPlaced {
+            vault_id,
+            hold_id,
+            placed_at,
+        } => (
+            "Legal Hold Placed",
+            format!("Hold `{hold_id}` placed on vault `{vault_id}` at epoch {placed_at}."),
+        ),
+        DispositionEvent::HoldReleased {
+            vault_id,
+            hold_id,
+            released_at,
+        } => (
+            "Legal Hold Released",
+            format!("Hold `{hold_id}` on vault `{vault_id}` released at epoch {released_at}."),
+        ),
+        DispositionEvent::HoldAccessed {
+            vault_id,
+            hold_id,
+            accessed_at,
+        } => (
+            "Held Data Accessed",
+            format!("Vault `{vault_id}` read under hold `{hold_id}` at epoch {accessed_at}."),
+        ),
+        DispositionEvent::ErasureDeferred {
+            trigger,
+            held_by,
+            deferred_at,
+        } => (
+            "Erasure Deferred by Legal Hold (key NOT destroyed)",
+            format!(
+                "Erasure of vault `{}` approved at epoch {deferred_at} but waiting for: {}. Ordinary access is blocked.",
+                trigger.vault_id,
+                held_by.join(", ")
+            ),
+        ),
     };
+    let summary = escape_html(&summary);
 
     let anchor_html = match &cert.timestamp_anchor {
         Some(a) => format!(

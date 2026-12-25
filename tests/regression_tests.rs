@@ -518,7 +518,7 @@ fn ledger_never_exposes_a_guessable_subject() {
                 assert_eq!(requested_by.unwrap(), *subject_ref, "requested by the subject");
                 assert_ne!(*subject_ref, guess);
             }
-            DispositionEvent::ObligationMissed(_) => unreachable!(),
+            other => panic!("unexpected event {other:?}"),
         }
     }
     assert!(!refs.contains(&guess));
@@ -576,4 +576,161 @@ fn certificate_proves_it_was_under_the_anchored_root() {
     late.timestamp_anchor = Some(anchored);
     late.anchor_proof = early.anchor_proof;
     assert!(!late.is_covered_by_anchor());
+}
+
+// ---- legal holds and request deadlines ----
+
+const DAY: u64 = 86_400;
+
+fn events_of(store: &ErasureStore) -> Vec<&DispositionEvent> {
+    store.ledger.events().iter().map(|(event, _)| event).collect()
+}
+
+#[test]
+fn hold_blocks_every_way_of_destroying_a_key() {
+    let mut store = new_store();
+    for id in ["withdraw", "expire", "parent"] {
+        seal(&mut store, id, (10, 900), &[]);
+    }
+    seal(&mut store, "child", (10, 9_000), &["parent"]);
+    for id in ["withdraw", "expire", "child"] {
+        store.place_hold(id, "case-1", 11).unwrap();
+    }
+
+    let cert = store.withdraw_and_shred("withdraw", subject(), None, 20).unwrap();
+    assert!(matches!(cert.event, DispositionEvent::ErasureDeferred { .. }));
+    let parent = store.withdraw_and_shred("parent", subject(), Some("T-1".into()), 20).unwrap();
+    assert_eq!(store.cascade_from_certificate("parent", &parent, 20).unwrap().len(), 1);
+    store.check_deadlines(1_000).unwrap();
+
+    for id in ["withdraw", "expire", "child"] {
+        assert!(store.wrapped_deks.contains_key(id), "{id} was destroyed under a hold");
+        assert!(store.ensure_within_retention(id, 21).is_err(), "{id} is still readable");
+        assert!(store.decrypt_record(id).is_ok(), "held data must be preserved");
+    }
+    assert!(!store.wrapped_deks.contains_key("parent"));
+    let count = store.ledger.len();
+    assert!(store.check_deadlines(1_001).unwrap().is_empty(), "deferral recorded once");
+    assert_eq!(store.ledger.len(), count);
+}
+
+#[test]
+fn erasure_completes_only_when_the_last_hold_is_released() {
+    let mut store = new_store();
+    seal(&mut store, "v", (10, 900), &[]);
+    store.place_hold("v", "case-1", 11).unwrap();
+    store.place_hold("v", "case-2", 11).unwrap();
+    store.withdraw_and_shred("v", subject(), Some("T-9".into()), 20).unwrap();
+
+    assert!(store.release_hold("v", "unknown", 30).is_err());
+    assert!(store.release_hold("v", "case-1", 30).unwrap().is_none());
+    assert!(store.wrapped_deks.contains_key("v"));
+    let cert = store.release_hold("v", "case-2", 40).unwrap().unwrap();
+    assert!(!store.wrapped_deks.contains_key("v"));
+    assert_eq!(cert.event.dsar_ticket_id(), Some("T-9"), "original ticket is kept");
+    assert!(cert.verify(&store.ledger.root()));
+    assert!(store.place_hold("v", "case-3", 50).is_err(), "too late to hold");
+}
+
+#[test]
+fn releasing_a_hold_without_a_waiting_erasure_destroys_nothing() {
+    let mut store = new_store();
+    seal(&mut store, "v", (10, 900), &[]);
+    store.place_hold("v", "case-1", 11).unwrap();
+    assert!(store.release_hold("v", "case-1", 12).unwrap().is_none());
+    assert!(store.decrypt_record("v").is_ok());
+    assert!(store.ensure_within_retention("v", 13).is_ok());
+}
+
+#[test]
+fn restoring_an_old_data_file_does_not_forget_a_hold() {
+    let dir = TempDir::new("hold-restore");
+    let paths = SqlitePaths::in_dir(dir.path());
+    let mut store = new_store();
+    seal(&mut store, "v", (10, 900), &[]);
+    save_sqlite_store(&store, &paths).unwrap();
+    let old = std::fs::read(&paths.data_db).unwrap();
+    store.place_hold("v", "case-1", 11).unwrap();
+    store.withdraw_and_shred("v", subject(), None, 20).unwrap();
+    save_sqlite_store(&store, &paths).unwrap();
+    std::fs::write(&paths.data_db, old).unwrap();
+
+    let mut store = load_sqlite_store(&paths, derive_kek(KEK)).unwrap();
+    store.check_deadlines(5_000).unwrap();
+    assert!(store.wrapped_deks.contains_key("v"));
+    assert!(store.ensure_within_retention("v", 21).is_err());
+}
+
+#[test]
+fn late_request_shows_in_the_bundle_even_if_the_sweep_never_runs() {
+    let mut store = new_store();
+    seal(&mut store, "v", (10, 900 * DAY), &[]);
+    let due = store.request_shred("v", subject(), Some("T-2".into()), 100).unwrap();
+    let check = |store: &ErasureStore, now| {
+        let bundle = build_evidence_bundle(&store.ledger, None, Some("T-2".into()), now).unwrap();
+        bundle.compliance_checks[3].satisfied
+    };
+    assert!(check(&store, due - 1));
+    assert!(!check(&store, due));
+
+    // Finishing late does not hide it either, and the miss is recorded once.
+    store.approve_shred("v", [7u8; 32], due + 5).unwrap();
+    store.check_deadlines(due + 6).unwrap();
+    assert!(!check(&store, due + 7));
+    let misses = events_of(&store)
+        .iter()
+        .filter(|e| matches!(e, DispositionEvent::ObligationMissed(_)))
+        .count();
+    assert_eq!(misses, 1);
+}
+
+#[test]
+fn sweep_reports_a_missed_request_and_a_hold_is_not_a_miss() {
+    let mut store = new_store();
+    seal(&mut store, "late", (10, 900 * DAY), &[]);
+    seal(&mut store, "held", (10, 900 * DAY), &[]);
+    store.request_shred_within("late", [8u8; 32], None, 100, Some(1)).unwrap();
+    store.request_shred_within("held", [8u8; 32], None, 100, Some(1)).unwrap();
+    store.place_hold("held", "case-1", 101).unwrap();
+    store.approve_shred("held", [7u8; 32], 102).unwrap();
+
+    let issued = store.check_deadlines(100 + 2 * DAY).unwrap();
+    assert_eq!(issued.len(), 1);
+    let DispositionEvent::ObligationMissed(miss) = &issued[0].event else {
+        panic!("expected a miss");
+    };
+    assert_eq!(miss.vault_id.as_deref(), Some("late"));
+}
+
+#[test]
+fn subject_filing_their_own_request_is_not_exposed_and_cannot_approve_it() {
+    let mut store = new_store();
+    seal(&mut store, "v", (10, 900), &[]);
+    store.request_shred("v", subject(), None, 20).unwrap();
+    assert!(store.approve_shred("v", subject(), 21).is_err());
+    let cert = store.approve_shred("v", [7u8; 32], 22).unwrap();
+    let DispositionEvent::ErasureAttested { requested_by, subject_ref, .. } = cert.event else {
+        panic!("expected an attestation");
+    };
+    assert_eq!(requested_by, Some(subject_ref));
+    assert_ne!(requested_by, Some(subject()));
+}
+
+#[test]
+fn cancelling_a_request_stays_on_record() {
+    let mut store = new_store();
+    seal(&mut store, "v", (10, 900 * DAY), &[]);
+    let due = store.request_shred("v", subject(), None, 20).unwrap();
+    store.cancel_shred("v", due + 1).unwrap();
+    let events = events_of(&store);
+    assert!(events.iter().any(|e| matches!(e, DispositionEvent::ObligationMissed(_))));
+    assert!(matches!(events.last(), Some(DispositionEvent::ErasureRequestCancelled { .. })));
+}
+
+#[test]
+fn certificate_html_escapes_caller_supplied_ids() {
+    let mut store = new_store();
+    seal(&mut store, "<script>alert(1)</script>", (10, 900), &[]);
+    let cert = store.ledger.issue_certificate(0).unwrap();
+    assert!(!erasure_proof::render_certificate_html(&cert).contains("<script>alert"));
 }

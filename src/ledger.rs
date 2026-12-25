@@ -13,7 +13,7 @@ use crate::attestation::{
     NegativeProof, ObligationBasis, PostShredVerification, SanitizationMethod,
 };
 use crate::mmr::{hash_leaf, MMRPosition, MMRProof, MerkleMountainRange};
-use crate::vault::{LawfulBasis, ShredReason};
+use crate::vault::{LawfulBasis, ShredReason, ShredTrigger};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimestampProvider {
@@ -87,6 +87,45 @@ pub enum DispositionEvent {
         attested_at: u64,
     },
     ObligationMissed(NegativeProof),
+    /// An erasure was asked for. With `due_at` on record, lateness can be seen from
+    /// the ledger alone, even if the operator never runs the deadline sweep.
+    ErasureRequested {
+        vault_id: String,
+        ct_commitment: [u8; 32],
+        subject_ref: [u8; 32],
+        obligation_basis: ObligationBasis,
+        dsar_ticket_id: Option<String>,
+        requested_at: u64,
+        due_at: u64,
+    },
+    ErasureRequestCancelled {
+        vault_id: String,
+        dsar_ticket_id: Option<String>,
+        cancelled_at: u64,
+    },
+    /// Legal hold: the vault's key may not be destroyed until every hold is released.
+    HoldPlaced {
+        vault_id: String,
+        hold_id: String,
+        placed_at: u64,
+    },
+    HoldReleased {
+        vault_id: String,
+        hold_id: String,
+        released_at: u64,
+    },
+    /// Held data was read after its erasure had been requested or its retention ended.
+    HoldAccessed {
+        vault_id: String,
+        hold_id: String,
+        accessed_at: u64,
+    },
+    /// An approved erasure that has to wait for the listed holds.
+    ErasureDeferred {
+        trigger: ShredTrigger,
+        held_by: Vec<String>,
+        deferred_at: u64,
+    },
 }
 
 /// v0.1 event encoding, which lacked the DSAR, operator and verification fields.
@@ -111,6 +150,34 @@ enum V01Event<'a> {
 }
 
 impl DispositionEvent {
+    /// The vault this event is about. Erasure attestations carry only an attestation ID.
+    pub fn vault_id(&self) -> Option<&str> {
+        match self {
+            Self::VaultSealed { vault_id, .. }
+            | Self::ShredTriggered { vault_id, .. }
+            | Self::ErasureRequested { vault_id, .. }
+            | Self::ErasureRequestCancelled { vault_id, .. }
+            | Self::HoldPlaced { vault_id, .. }
+            | Self::HoldReleased { vault_id, .. }
+            | Self::HoldAccessed { vault_id, .. } => Some(vault_id),
+            Self::ErasureDeferred { trigger, .. } => Some(&trigger.vault_id),
+            Self::ObligationMissed(proof) => proof.vault_id.as_deref(),
+            Self::ErasureAttested { .. } => None,
+        }
+    }
+
+    pub fn dsar_ticket_id(&self) -> Option<&str> {
+        match self {
+            Self::ShredTriggered { dsar_ticket_id, .. }
+            | Self::ErasureAttested { dsar_ticket_id, .. }
+            | Self::ErasureRequested { dsar_ticket_id, .. }
+            | Self::ErasureRequestCancelled { dsar_ticket_id, .. } => dsar_ticket_id.as_deref(),
+            Self::ErasureDeferred { trigger, .. } => trigger.dsar_ticket_id.as_deref(),
+            Self::ObligationMissed(proof) => proof.dsar_ticket_id.as_deref(),
+            _ => None,
+        }
+    }
+
     /// True if `leaf_hash` commits to this event in the current or the v0.1 encoding.
     fn matches_leaf_hash(&self, leaf_hash: &[u8; 32]) -> bool {
         let matches = |bytes: Result<Vec<u8>, serde_json::Error>| {

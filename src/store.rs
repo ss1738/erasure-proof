@@ -54,6 +54,14 @@ pub enum StoreError {
     VaultIdInUse(String),
     #[error("retention period has ended for vault: {0}")]
     RetentionExpired(String),
+    #[error("erasure of vault {0} is approved and waiting for a legal hold; only hold access is allowed")]
+    ErasurePending(String),
+    #[error("vault {0} has no active legal hold named {1}")]
+    HoldNotFound(String, String),
+    #[error("vault {0} is already shredded")]
+    AlreadyShredded(String),
+    #[error("hold ID must be 1-128 characters with no control characters")]
+    InvalidHoldId,
     #[error("ledger failed its integrity check: an event does not match its recorded hash")]
     LedgerTampered,
     #[error("ledger on disk was changed by another process; reload before writing")]
@@ -531,6 +539,14 @@ impl ErasureStore {
             .ok_or(StoreError::CertificateIssueFailed)
     }
 
+    /// How `actor` is written to the ledger for this vault: the blinded reference if
+    /// they are its data subject, otherwise unchanged.
+    fn actor_ref(&self, vault_id: &str, actor: [u8; 32]) -> Result<[u8; 32], StoreError> {
+        let blinded = self.subject_ref_for(vault_id, actor)?;
+        let subject = self.vaults.get(vault_id).and_then(|v| v.subject_ref);
+        Ok(if subject == Some(blinded) { blinded } else { actor })
+    }
+
     /// The reference under which `subject` appears for this vault. Records sealed
     /// before salting, and shredded ones, have no salt and return `subject` unchanged.
     fn subject_ref_for(&self, vault_id: &str, subject: [u8; 32]) -> Result<[u8; 32], StoreError> {
@@ -644,8 +660,10 @@ impl ErasureStore {
             for child_id in children {
                 visited.insert(child_id.clone());
                 queue.push(child_id.clone());
-                // Already shredded, but its own descendants may not be.
-                if !self.wrapped_deks.contains_key(&child_id) {
+                // Already shredded or waiting on a hold, but its own descendants may not be.
+                if !self.wrapped_deks.contains_key(&child_id)
+                    || self.ledger.erasure_state(&child_id).deferred.is_some()
+                {
                     continue;
                 }
                 let (ct_commitment, subject_ref, obligation_basis) = {
@@ -693,19 +711,97 @@ impl ErasureStore {
                 approved_by,
                 ..
             } => (dsar_ticket_id.clone(), *requested_by, *approved_by),
+            DispositionEvent::ErasureDeferred { trigger, .. } => (
+                trigger.dsar_ticket_id.clone(),
+                trigger.requested_by,
+                trigger.approved_by,
+            ),
             _ => (None, None, None),
         };
         self.cascade_shred_descendants(root_vault_id, ticket, requested_by, approved_by, now)
     }
 
-    /// Refuse access to a record whose retention period has ended, even if the
-    /// deadline sweep has not shredded it yet.
+    /// Refuse ordinary access to a record whose retention period has ended (even if
+    /// the sweep has not shredded it yet) or whose approved erasure awaits a hold.
     pub fn ensure_within_retention(&self, vault_id: &str, now: u64) -> Result<(), StoreError> {
+        if self.ledger.erasure_state(vault_id).deferred.is_some() {
+            return Err(StoreError::ErasurePending(vault_id.to_string()));
+        }
         match self.vaults.get(vault_id).and_then(|v| v.expires_at) {
             Some(expires_at) if now >= expires_at => {
                 Err(StoreError::RetentionExpired(vault_id.to_string()))
             }
             _ => Ok(()),
+        }
+    }
+
+    /// Block destruction of a vault's key until the hold is released.
+    pub fn place_hold(&mut self, vault_id: &str, hold_id: &str, now: u64) -> Result<(), StoreError> {
+        let hold_id = hold_id.trim();
+        if hold_id.is_empty() || hold_id.len() > 128 || hold_id.chars().any(char::is_control) {
+            return Err(StoreError::InvalidHoldId);
+        }
+        if !self.vaults.contains_key(vault_id) {
+            return Err(StoreError::VaultNotFound(vault_id.to_string()));
+        }
+        let state = self.ledger.erasure_state(vault_id);
+        if state.shredded {
+            return Err(StoreError::AlreadyShredded(vault_id.to_string()));
+        }
+        if !state.active_holds.contains(hold_id) {
+            self.ledger.record(DispositionEvent::HoldPlaced {
+                vault_id: vault_id.to_string(),
+                hold_id: hold_id.to_string(),
+                placed_at: now,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Release a hold. If it was the last one and an erasure was waiting, the key is
+    /// destroyed now and the certificate returned.
+    pub fn release_hold(
+        &mut self,
+        vault_id: &str,
+        hold_id: &str,
+        now: u64,
+    ) -> Result<Option<DispositionCertificate>, StoreError> {
+        self.ensure_hold(vault_id, hold_id)?;
+        self.ledger.record(DispositionEvent::HoldReleased {
+            vault_id: vault_id.to_string(),
+            hold_id: hold_id.trim().to_string(),
+            released_at: now,
+        })?;
+        let state = self.ledger.erasure_state(vault_id);
+        match state.deferred {
+            Some(trigger) if state.active_holds.is_empty() => self
+                .record_shred_and_issue_cert("hold-released", vault_id, trigger, now)
+                .map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Log a read of held data. Call before decrypting under a hold.
+    pub fn record_hold_access(
+        &mut self,
+        vault_id: &str,
+        hold_id: &str,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        self.ensure_hold(vault_id, hold_id)?;
+        self.ledger.record(DispositionEvent::HoldAccessed {
+            vault_id: vault_id.to_string(),
+            hold_id: hold_id.trim().to_string(),
+            accessed_at: now,
+        })?;
+        Ok(())
+    }
+
+    fn ensure_hold(&self, vault_id: &str, hold_id: &str) -> Result<(), StoreError> {
+        if self.ledger.erasure_state(vault_id).active_holds.contains(hold_id.trim()) {
+            Ok(())
+        } else {
+            Err(StoreError::HoldNotFound(vault_id.into(), hold_id.into()))
         }
     }
 
@@ -761,6 +857,7 @@ impl ErasureStore {
         }
     }
 
+    /// Every key destruction goes through here, so this is where holds are enforced.
     fn record_shred_and_issue_cert(
         &mut self,
         attestation_prefix: &str,
@@ -768,6 +865,23 @@ impl ErasureStore {
         trigger: ShredTrigger,
         now: u64,
     ) -> Result<DispositionCertificate, StoreError> {
+        let state = self.ledger.erasure_state(vault_id);
+        if let Some(miss) = state.unrecorded_miss(vault_id, now) {
+            self.ledger.record(DispositionEvent::ObligationMissed(miss))?;
+        }
+        if !state.active_holds.is_empty() {
+            let pos = self.ledger.record(DispositionEvent::ErasureDeferred {
+                trigger,
+                held_by: state.active_holds.into_iter().collect(),
+                deferred_at: now,
+            })?;
+            let sk = self.signing_key()?;
+            return self
+                .ledger
+                .issue_signed_certificate(pos.leaf_index, &sk)
+                .ok_or(StoreError::CertificateIssueFailed);
+        }
+
         if let Some(removed) = self.wrapped_deks.remove(vault_id) {
             zeroize_wrapped(removed);
         }
@@ -813,11 +927,7 @@ impl ErasureStore {
         dsar_ticket_id: Option<String>,
         now: u64,
     ) -> Result<DispositionCertificate, StoreError> {
-        let caller = if caller == self.controller_id()? {
-            caller
-        } else {
-            self.subject_ref_for(vault_id, caller)?
-        };
+        let caller = self.actor_ref(vault_id, caller)?;
         let vault = self
             .vaults
             .get_mut(vault_id)
@@ -826,29 +936,71 @@ impl ErasureStore {
         self.record_shred_and_issue_cert("shred", vault_id, trigger, now)
     }
 
-    /// Dual-control step 1: submit a shred request tied to a DSAR ticket ID.
+    /// Dual-control step 1: submit a shred request tied to a DSAR ticket ID, due within
+    /// the default response time of the vault's obligation basis.
     pub fn request_shred(
         &mut self,
         vault_id: &str,
         requester: [u8; 32],
         dsar_ticket_id: Option<String>,
         now: u64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<u64, StoreError> {
+        self.request_shred_within(vault_id, requester, dsar_ticket_id, now, None)
+    }
+
+    /// As `request_shred`, with an explicit response time. Returns the due date.
+    pub fn request_shred_within(
+        &mut self,
+        vault_id: &str,
+        requester: [u8; 32],
+        dsar_ticket_id: Option<String>,
+        now: u64,
+        days: Option<u32>,
+    ) -> Result<u64, StoreError> {
+        let requester = self.actor_ref(vault_id, requester)?;
         let vault = self
             .vaults
             .get_mut(vault_id)
             .ok_or_else(|| StoreError::VaultNotFound(vault_id.to_string()))?;
         vault.request_shred(requester, dsar_ticket_id, now)?;
-        Ok(())
+        let days = days.map_or(vault.obligation_basis.response_days(), u64::from);
+        let due_at = now.saturating_add(days * 86_400);
+        self.ledger.record(DispositionEvent::ErasureRequested {
+            vault_id: vault_id.to_string(),
+            ct_commitment: vault.ct_commitment.ok_or(VaultError::NotSealed)?,
+            subject_ref: vault.subject_ref.ok_or(VaultError::NotSealed)?,
+            obligation_basis: vault.obligation_basis,
+            dsar_ticket_id: vault
+                .pending_shred
+                .as_ref()
+                .and_then(|p| p.dsar_ticket_id.clone()),
+            requested_at: now,
+            due_at,
+        })?;
+        Ok(due_at)
     }
 
     /// Dual-control cancel: clear a pending shred request without destroying the DEK.
-    pub fn cancel_shred(&mut self, vault_id: &str) -> Result<crate::vault::PendingShredRequest, StoreError> {
+    /// The cancellation stays on record.
+    pub fn cancel_shred(
+        &mut self,
+        vault_id: &str,
+        now: u64,
+    ) -> Result<crate::vault::PendingShredRequest, StoreError> {
         let vault = self
             .vaults
             .get_mut(vault_id)
             .ok_or_else(|| StoreError::VaultNotFound(vault_id.to_string()))?;
-        Ok(vault.cancel_shred()?)
+        let cancelled = vault.cancel_shred()?;
+        if let Some(miss) = self.ledger.erasure_state(vault_id).unrecorded_miss(vault_id, now) {
+            self.ledger.record(DispositionEvent::ObligationMissed(miss))?;
+        }
+        self.ledger.record(DispositionEvent::ErasureRequestCancelled {
+            vault_id: vault_id.to_string(),
+            dsar_ticket_id: cancelled.dsar_ticket_id.clone(),
+            cancelled_at: now,
+        })?;
+        Ok(cancelled)
     }
 
     /// Dual-control step 2: distinct approver authorizes DEK destruction.
@@ -858,6 +1010,7 @@ impl ErasureStore {
         approver: [u8; 32],
         now: u64,
     ) -> Result<DispositionCertificate, StoreError> {
+        let approver = self.actor_ref(vault_id, approver)?;
         let vault = self
             .vaults
             .get_mut(vault_id)
@@ -871,12 +1024,19 @@ impl ErasureStore {
         let mut issued = Vec::new();
         let sk = self.signing_key()?;
 
-        // Withdrawn vaults were already shredded and attested.
-        let shredded = self.ledger.shredded_vault_ids();
+        let states = self.ledger.erasure_states();
+        for (vault_id, state) in &states {
+            if let Some(miss) = state.unrecorded_miss(vault_id, now) {
+                let pos = self.ledger.record(DispositionEvent::ObligationMissed(miss))?;
+                issued.extend(self.ledger.issue_signed_certificate(pos.leaf_index, &sk));
+            }
+        }
+
+        // Withdrawn vaults were already shredded and attested, or await a hold.
         let vault_ids: Vec<String> = self
             .vaults
             .keys()
-            .filter(|vid| !shredded.contains(*vid))
+            .filter(|vid| !states.get(*vid).is_some_and(|s| s.shredded || s.deferred.is_some()))
             .cloned()
             .collect();
         for vid in vault_ids {

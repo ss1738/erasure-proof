@@ -23,6 +23,15 @@ pub enum ObligationBasis {
 }
 
 impl ObligationBasis {
+    /// Default number of days to complete an erasure request. A starting point
+    /// only: extensions and local rules vary, so callers can pass their own date.
+    pub fn response_days(self) -> u64 {
+        match self {
+            Self::CcpaAb1008 => 45,
+            _ => 30,
+        }
+    }
+
     /// Human-readable framework & jurisdiction label for disposition certificates.
     pub fn label(self) -> &'static str {
         match self {
@@ -85,6 +94,10 @@ pub struct NegativeProof {
     pub obligation_basis: ObligationBasis,
     pub deadline_epoch: u64,
     pub detected_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsar_ticket_id: Option<String>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -226,6 +239,8 @@ impl ErasureAttestation {
             obligation_basis: self.obligation_basis?,
             deadline_epoch: deadline,
             detected_at: now,
+            vault_id: None,
+            dsar_ticket_id: None,
         })
     }
 }
