@@ -1,6 +1,14 @@
 # erasure-proof
 
+![erasure-proof](assets/og-card.jpg)
+
 `erasure-proof` is a standalone Rust CLI and HTTP sidecar for **crypto-shredding** and **verifiable data deletion** (ISO/IEC 27001, NIST SP 800-88, EU/UK GDPR Art. 17, India DPDP, US CCPA/HIPAA, Brazil LGPD, Canada PIPEDA, Singapore PDPA, Japan APPI).
+
+## Live Simulation & Proof
+
+https://github.com/ss1738/erasure-proof/raw/main/assets/demo-simulation.mp4
+
+![Live simulation state after consent withdrawal and MMR proof verification](assets/demo-final.png)
 
 ## How it works
 
@@ -72,7 +80,9 @@ Open `http://127.0.0.1:8080/demo` for the interactive walkthrough UI.
 - `GET /certificates/{leaf_index}`
 - `GET /certificates/{leaf_index}/html`
 
-## Tests & Lint
+## Verification
+
+All 9 integration tests and `cargo clippy --all-targets -- -D warnings` pass (`0` warnings):
 
 ```bash
 cargo clippy --all-targets -- -D warnings
