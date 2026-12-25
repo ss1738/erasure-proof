@@ -4,8 +4,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use erasure_proof::bundle_verify::verify_bundle;
 use erasure_proof::{
     anchor_rekor, anchor_rekor_v2, anchor_rfc3161, build_evidence_bundle, derive_kek,
+    AuditorEvidenceBundle,
     load_sqlite_audit_ledger, load_sqlite_store, parse_operator_tokens, render_bundle_html,
     router, save_sqlite_store, verify_rfc3161_token_digest, AppState, AwsKmsProvider,
     DispositionCertificate, DispositionEvent, ErasureStore, KekProvider, LawfulBasis, LocalKekProvider,
@@ -241,6 +243,17 @@ enum Commands {
         /// Filter certificates to a specific DSAR ticket ID
         #[arg(long)]
         dsar_ticket: Option<String>,
+    },
+    /// Verify an evidence bundle offline, recomputing its totals and checks
+    VerifyBundle {
+        #[arg(long)]
+        bundle: PathBuf,
+        /// Controller public key (hex) obtained separately from the bundle
+        #[arg(long)]
+        pubkey: Option<String>,
+        /// Earlier full bundle, to show that history was not rewritten since
+        #[arg(long)]
+        previous: Option<PathBuf>,
     },
     /// Print current MMR root hex
     Root,
@@ -602,6 +615,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             store.ledger.record_anchor(anchor.clone());
             save_any(&store, &paths, sqlite_ref)?;
             println!("{}", serde_json::to_string_pretty(&anchor)?);
+        }
+        Commands::VerifyBundle {
+            bundle,
+            pubkey,
+            previous,
+        } => {
+            let bundle = serde_json::from_slice(&fs::read(bundle)?)?;
+            let previous = previous
+                .map(|path| -> Result<AuditorEvidenceBundle, Box<dyn std::error::Error>> {
+                    Ok(serde_json::from_slice(&fs::read(path)?)?)
+                })
+                .transpose()?;
+            let report = verify_bundle(&bundle, pubkey.as_deref(), previous.as_ref());
+            for (label, lines) in [
+                ("ok", &report.verified),
+                ("PROBLEM", &report.problems),
+                ("not checked", &report.not_checked),
+            ] {
+                for line in lines {
+                    println!("{label}: {line}");
+                }
+            }
+            if !report.passed() {
+                std::process::exit(1);
+            }
+            println!("BUNDLE VERIFIED");
         }
         Commands::ExportBundle {
             out,

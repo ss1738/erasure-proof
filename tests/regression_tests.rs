@@ -7,10 +7,12 @@ use axum::{routing::post, Router};
 use erasure_proof::{
     anchor_rfc3161, build_evidence_bundle, derive_kek, load_sqlite_audit_ledger, load_sqlite_store,
     router, save_sqlite_store, sha256_digest, sign_aws_sigv4_with_token, AppState,
-    DispositionCertificate, DispositionEvent, ErasureStore, MerkleMountainRange, SealPolicy,
+    AuditorEvidenceBundle, DispositionCertificate, DispositionEvent, DispositionLedger, ErasureStore,
+    MerkleMountainRange, SealPolicy,
     SqlitePaths, StorePaths,
     TimestampAnchor, TimestampProvider,
 };
+use erasure_proof::bundle_verify::verify_bundle;
 use erasure_proof::store::StoreError;
 use rusqlite::Connection;
 
@@ -902,4 +904,92 @@ fn existing_store_can_adopt_an_epoch_root() {
     assert!(load_sqlite_store(&upgraded, derive_kek(KEK)).unwrap().decrypt_record("keep").is_ok());
     seal(&mut store, "x", (10, 900), &[]);
     assert!(save_sqlite_store(&store, &fixture.paths).is_err(), "protection cannot be dropped");
+}
+
+// ---- offline bundle verification ----
+
+/// Recompute hash and signature, as a dishonest operator with the key could.
+fn reseal(bundle: &mut AuditorEvidenceBundle, key: &ed25519_dalek::SigningKey) {
+    use ed25519_dalek::Signer;
+    // Same field order as the struct, which is what the hash covers.
+    let text = serde_json::to_string(&*bundle).unwrap();
+    let body = format!("{}}}", &text[..text.find(",\"bundle_hash_blake3\"").unwrap()]);
+    let hash = blake3::hash(body.as_bytes());
+    bundle.bundle_hash_blake3 = hex::encode(hash.as_bytes());
+    bundle.controller_signature = Some(hex::encode(key.sign(hash.as_bytes()).to_bytes()));
+    assert!(bundle.verify_bundle_hash(), "test must reproduce the real hash");
+}
+
+fn bundle_fixture() -> (ErasureStore, AuditorEvidenceBundle) {
+    let mut store = new_store();
+    seal(&mut store, "a", (10, 900 * DAY), &[]);
+    seal(&mut store, "b", (10, 900 * DAY), &[]);
+    let due = store.request_shred("a", subject(), Some("T-1".into()), 20).unwrap();
+    store.approve_shred("a", [7u8; 32], due + 1).unwrap();
+    let key = store.signing_key().unwrap();
+    let bundle = build_evidence_bundle(&store.ledger, Some(&key), None, due + 2).unwrap();
+    (store, bundle)
+}
+
+#[test]
+fn honest_bundle_verifies_and_the_key_must_be_the_expected_one() {
+    let (store, bundle) = bundle_fixture();
+    let key = hex::encode(store.controller_id().unwrap());
+    let report = verify_bundle(&bundle, Some(&key), None);
+    assert!(report.passed(), "{:?}", report.problems);
+    assert!(!verify_bundle(&bundle, Some(&"00".repeat(32)), None).passed());
+}
+
+#[test]
+fn operator_cannot_sign_a_false_summary_or_hide_an_event() {
+    let (store, honest) = bundle_fixture();
+    let key = store.signing_key().unwrap();
+    assert_eq!(honest.summary.obligations_missed, 1);
+
+    let mut lie = honest.clone();
+    lie.summary.obligations_missed = 0;
+    reseal(&mut lie, &key);
+    assert!(!verify_bundle(&lie, None, None).passed());
+
+    let mut lie = honest.clone();
+    lie.compliance_checks[3].satisfied = true;
+    reseal(&mut lie, &key);
+    assert!(!verify_bundle(&lie, None, None).passed());
+
+    let mut lie = honest.clone();
+    lie.certificates.retain(|c| !matches!(c.event, DispositionEvent::ObligationMissed(_)));
+    reseal(&mut lie, &key);
+    assert!(!verify_bundle(&lie, None, None).passed());
+    lie.total_ledger_events = lie.certificates.len();
+    reseal(&mut lie, &key);
+    assert!(!verify_bundle(&lie, None, None).passed());
+}
+
+#[test]
+fn previous_bundle_exposes_a_rewritten_history() {
+    let (mut store, earlier) = bundle_fixture();
+    store.withdraw_and_shred("b", subject(), Some("T-2".into()), 50 * DAY).unwrap();
+    let key = store.signing_key().unwrap();
+    let later = build_evidence_bundle(&store.ledger, Some(&key), None, 51 * DAY).unwrap();
+    assert!(verify_bundle(&later, None, Some(&earlier)).passed());
+
+    // Same operator, same key, but a clean new ledger without the missed deadline.
+    let mut rewritten = DispositionLedger::new();
+    rewritten.controller_pubkey = store.ledger.controller_pubkey;
+    for (event, _) in store.ledger.events() {
+        if !matches!(event, DispositionEvent::ObligationMissed(_)) {
+            rewritten.record(event.clone()).unwrap();
+        }
+    }
+    let forged = build_evidence_bundle(&rewritten, Some(&key), None, 51 * DAY).unwrap();
+    assert!(!verify_bundle(&forged, None, Some(&earlier)).passed());
+}
+
+#[test]
+fn single_ticket_bundle_says_what_it_cannot_show() {
+    let (store, _) = bundle_fixture();
+    let bundle = build_evidence_bundle(&store.ledger, None, Some("T-1".into()), 40 * DAY).unwrap();
+    let report = verify_bundle(&bundle, None, None);
+    assert!(report.passed(), "{:?}", report.problems);
+    assert!(report.not_checked.iter().any(|n| n.contains("single-ticket")));
 }

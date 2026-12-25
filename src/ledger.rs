@@ -374,6 +374,10 @@ impl DispositionLedger {
         )
     }
 
+    pub fn root_at(&self, leaf_count: u64) -> Option<[u8; 32]> {
+        self.mmr.root_at(leaf_count)
+    }
+
     /// True if the anchor's root is one this ledger really had at that size.
     pub fn owns_anchor(&self, anchor: &TimestampAnchor) -> bool {
         self.mmr.root_at(anchor.anchored_leaf_count) == Some(anchor.anchored_root)
@@ -435,7 +439,8 @@ impl DispositionLedger {
             },
             mmr_root: self.mmr.root(),
             proof,
-            controller_pubkey: self.controller_pubkey,
+            // Only a signature makes a claim about who issued this.
+            controller_pubkey: None,
             signature: None,
             timestamp_anchor,
             anchor_proof,

@@ -3,6 +3,7 @@
 pub mod api;
 pub mod attestation;
 pub mod bundle;
+pub mod bundle_verify;
 pub mod crypto_shred;
 pub mod demo;
 pub mod epoch_root;
