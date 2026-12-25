@@ -24,7 +24,7 @@ pub use bundle::{
     BundleSummary, ComplianceFrameworkCheck,
 };
 pub use crypto_shred::{
-    commit_ciphertext, decrypt_with_dek, derive_kek, encrypt_with_new_dek, unwrap_secret,
+    blind_subject, commit_ciphertext, decrypt_with_dek, derive_kek, encrypt_with_new_dek, unwrap_secret,
     wrap_secret, CryptoShredError, DataEncryptionKey, SealedPayload, WrappedSecret,
 };
 pub use kms::{

@@ -7,7 +7,8 @@ use axum::{routing::post, Router};
 use erasure_proof::{
     anchor_rfc3161, build_evidence_bundle, derive_kek, load_sqlite_audit_ledger, load_sqlite_store,
     router, save_sqlite_store, sha256_digest, sign_aws_sigv4_with_token, AppState,
-    DispositionCertificate, DispositionEvent, ErasureStore, SealPolicy, SqlitePaths, StorePaths,
+    DispositionCertificate, DispositionEvent, ErasureStore, MerkleMountainRange, SealPolicy,
+    SqlitePaths, StorePaths,
     TimestampAnchor, TimestampProvider,
 };
 use rusqlite::Connection;
@@ -496,4 +497,83 @@ fn sigv4_matches_botocore_with_and_without_a_session_token() {
         .ends_with("ec66f4a78c56197fea7ce44669c9098cd81dbb3cb9abcaa8e4de2330191722f2"));
     assert!(sign(Some("SESSIONTOKEN"))
         .ends_with("5f4dfc2fc05fee940dbfaa88175c00593452a12cc5b0eefbb8335969e7802adc"));
+}
+
+// ---- ledger privacy ----
+
+#[test]
+fn ledger_never_exposes_a_guessable_subject() {
+    let guess = subject();
+    let mut store = new_store();
+    seal(&mut store, "a", (10, 900), &[]);
+    seal(&mut store, "b", (10, 900), &[]);
+    store.withdraw_and_shred("a", guess, None, 20).unwrap();
+
+    let mut refs = Vec::new();
+    for (event, _) in store.ledger.events() {
+        match event {
+            DispositionEvent::VaultSealed { subject_ref, .. } => refs.push(*subject_ref),
+            DispositionEvent::ShredTriggered { subject_ref, requested_by, .. }
+            | DispositionEvent::ErasureAttested { subject_ref, requested_by, .. } => {
+                assert_eq!(requested_by.unwrap(), *subject_ref, "requested by the subject");
+                assert_ne!(*subject_ref, guess);
+            }
+            DispositionEvent::ObligationMissed(_) => unreachable!(),
+        }
+    }
+    assert!(!refs.contains(&guess));
+    assert_ne!(refs[0], refs[1], "one person's records must not be linkable");
+}
+
+#[test]
+fn blinded_subject_can_still_withdraw_after_a_reload_but_a_stranger_cannot() {
+    let dir = TempDir::new("blind");
+    let paths = SqlitePaths::in_dir(dir.path());
+    let mut store = new_store();
+    seal(&mut store, "v", (10, 900), &[]);
+    save_sqlite_store(&store, &paths).unwrap();
+    let mut store = load_sqlite_store(&paths, derive_kek(KEK)).unwrap();
+    assert!(store.withdraw_and_shred("v", [9u8; 32], None, 20).is_err());
+    store.withdraw_and_shred("v", subject(), None, 20).unwrap();
+    assert!(!store.wrapped_deks.contains_key("v"), "salt must go with the DEK");
+}
+
+// ---- anchored certificates ----
+
+#[test]
+fn proofs_against_every_earlier_root_verify() {
+    let mut mmr = MerkleMountainRange::new();
+    let leaves: Vec<[u8; 32]> = (0..40u8).map(|i| [i; 32]).collect();
+    let mut roots = Vec::new();
+    for leaf in &leaves {
+        mmr.append(*leaf);
+        roots.push(mmr.root());
+    }
+    for count in 1..=40u64 {
+        let root = roots[count as usize - 1];
+        assert_eq!(mmr.root_at(count), Some(root));
+        for index in 0..count {
+            let proof = mmr.prove_at(index, count).unwrap();
+            assert!(MerkleMountainRange::verify(&proof, &leaves[index as usize], &root));
+        }
+        assert!(mmr.prove_at(count, count).is_none());
+    }
+    assert!(mmr.root_at(0).is_none() && mmr.root_at(41).is_none());
+}
+
+#[test]
+fn certificate_proves_it_was_under_the_anchored_root() {
+    let mut store = new_store();
+    seal(&mut store, "a", (10, 900), &[]);
+    let anchored = anchor(TimestampProvider::Rfc3161Tsa, store.ledger.root(), 1);
+    store.ledger.record_anchor(anchored.clone());
+    seal(&mut store, "b", (10, 900), &[]);
+
+    let early = store.ledger.issue_certificate(0).unwrap();
+    assert!(early.is_covered_by_anchor());
+    // An older timestamp cannot be borrowed for a later event.
+    let mut late = store.ledger.issue_certificate(1).unwrap();
+    late.timestamp_anchor = Some(anchored);
+    late.anchor_proof = early.anchor_proof;
+    assert!(!late.is_covered_by_anchor());
 }

@@ -608,6 +608,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if verify_anchor {
                 if let Some(anchor) = &cert.timestamp_anchor {
+                    if !cert.is_covered_by_anchor() {
+                        eprintln!("INVALID: this event is not proven to be under the anchored root");
+                        std::process::exit(1);
+                    }
                     if let Some(tok_hex) = &anchor.token_der_hex {
                         verify_rfc3161_token_digest(tok_hex, &anchor.anchored_root)?;
                         println!(

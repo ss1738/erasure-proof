@@ -4,7 +4,7 @@
 //! negative-proof SLA miss into an append-only MMR and issues verifiable
 //! NIST SP 800-88 Rev. 2 / GDPR Art. 17 disposition certificates.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -188,9 +188,24 @@ pub struct DispositionCertificate {
     /// External verifiable timestamp anchor covering this leaf's MMR root, if available.
     #[serde(default)]
     pub timestamp_anchor: Option<TimestampAnchor>,
+    /// Proof that this leaf is under `timestamp_anchor.anchored_root`, which differs
+    /// from `mmr_root` once later events have been recorded.
+    #[serde(default)]
+    pub anchor_proof: Option<MMRProof>,
 }
 
 impl DispositionCertificate {
+    /// True if this event was in the ledger when the attached anchor was made.
+    /// The anchor's own evidence (e.g. the TSA token) has to be checked separately.
+    pub fn is_covered_by_anchor(&self) -> bool {
+        match (&self.timestamp_anchor, &self.anchor_proof) {
+            (Some(anchor), Some(proof)) => {
+                MerkleMountainRange::verify(proof, &self.leaf_hash, &anchor.anchored_root)
+            }
+            _ => false,
+        }
+    }
+
     fn signing_message(leaf_hash: &[u8; 32], mmr_root: &[u8; 32]) -> [u8; 64] {
         let mut msg = [0u8; 64];
         msg[..32].copy_from_slice(leaf_hash);
@@ -292,17 +307,9 @@ impl DispositionLedger {
         )
     }
 
-    /// MMR root after each of the given leaf counts (counts beyond the ledger are omitted).
-    pub fn roots_at(&self, leaf_counts: &BTreeSet<u64>) -> BTreeMap<u64, [u8; 32]> {
-        let mut mmr = MerkleMountainRange::new();
-        let mut roots = BTreeMap::new();
-        for (_, leaf_hash) in &self.events {
-            mmr.append(*leaf_hash);
-            if leaf_counts.contains(&mmr.size()) {
-                roots.insert(mmr.size(), mmr.root());
-            }
-        }
-        roots
+    /// True if the anchor's root is one this ledger really had at that size.
+    pub fn owns_anchor(&self, anchor: &TimestampAnchor) -> bool {
+        self.mmr.root_at(anchor.anchored_leaf_count) == Some(anchor.anchored_root)
     }
 
     /// Check every event against its leaf hash and the leaf hashes against the MMR.
@@ -347,6 +354,10 @@ impl DispositionLedger {
     pub fn issue_certificate(&self, leaf_index: u64) -> Option<DispositionCertificate> {
         let (event, leaf_hash) = self.events.get(leaf_index as usize)?.clone();
         let proof = self.mmr.prove(leaf_index)?;
+        let timestamp_anchor = self.anchor_for_leaf(leaf_index);
+        let anchor_proof = timestamp_anchor
+            .as_ref()
+            .and_then(|a| self.mmr.prove_at(leaf_index, a.anchored_leaf_count));
         Some(DispositionCertificate {
             tool_version: default_tool_version(),
             event,
@@ -359,7 +370,8 @@ impl DispositionLedger {
             proof,
             controller_pubkey: self.controller_pubkey,
             signature: None,
-            timestamp_anchor: self.anchor_for_leaf(leaf_index),
+            timestamp_anchor,
+            anchor_proof,
         })
     }
 

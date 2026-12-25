@@ -44,6 +44,10 @@ pub struct WrappedSecret {
     /// Optional external key reference (e.g. KMS key ARN or Vault transit key name).
     #[serde(default)]
     pub key_ref: Option<String>,
+    /// For a record's DEK: the wrapped salt that blinds its subject in the ledger.
+    /// It lives here so that destroying the DEK entry always destroys the salt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_salt: Option<Box<WrappedSecret>>,
 }
 
 /// Per-record 256-bit DEK, zeroized on drop.
@@ -83,6 +87,7 @@ pub fn wrap_secret(kek: &[u8; 32], secret: &[u8]) -> Result<WrappedSecret, Crypt
         nonce: nonce_bytes,
         provider: Some("local-hyok".into()),
         key_ref: None,
+        subject_salt: None,
     })
 }
 
@@ -95,7 +100,15 @@ pub fn unwrap_secret(kek: &[u8; 32], wrapped: &WrappedSecret) -> Result<Vec<u8>,
         .map_err(|_| CryptoShredError::DecryptFailed)
 }
 
-/// Compute `blake3("erasure-proof:ct:v1\0" || nonce || ciphertext)`.
+/// Keyed hash of a subject identifier. Without `salt` it cannot be tested against guesses.
+pub fn blind_subject(salt: &[u8; 32], subject: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(salt);
+    hasher.update(b"erasure-proof:subject:v1\0");
+    hasher.update(subject);
+    *hasher.finalize().as_bytes()
+}
+
+/// Compute `blake3("erasure-proof:ct:v1\0"|| nonce || ciphertext)`.
 pub fn commit_ciphertext(nonce: &[u8; 12], ciphertext: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"erasure-proof:ct:v1\0");

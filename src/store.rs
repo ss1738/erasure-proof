@@ -22,7 +22,7 @@ use crate::attestation::{
     SanitizationMethod,
 };
 use crate::crypto_shred::{
-    commit_ciphertext, decrypt_with_dek, encrypt_with_new_dek, unwrap_secret, wrap_secret,
+    blind_subject, commit_ciphertext, decrypt_with_dek, encrypt_with_new_dek, unwrap_secret, wrap_secret,
     CryptoShredError, DataEncryptionKey, SealedPayload, WrappedSecret,
 };
 use crate::ledger::{DispositionCertificate, DispositionEvent, DispositionLedger};
@@ -260,6 +260,9 @@ fn write_atomic(path: &Path, bytes: &[u8], restrict_perms: bool) -> Result<(), S
 fn zeroize_wrapped(mut w: WrappedSecret) {
     w.ciphertext.zeroize();
     w.nonce.zeroize();
+    if let Some(salt) = w.subject_salt {
+        zeroize_wrapped(*salt);
+    }
 }
 
 impl ErasureStore {
@@ -475,7 +478,7 @@ impl ErasureStore {
         subject_ref: [u8; 32],
         policy: SealPolicy,
         payload: SealedPayload,
-        wrapped_dek: WrappedSecret,
+        mut wrapped_dek: WrappedSecret,
         window: (u64, u64),
     ) -> Result<DispositionCertificate, StoreError> {
         let (now, expires_at) = window;
@@ -485,6 +488,14 @@ impl ErasureStore {
         }
         let controller = self.controller_id()?;
         let ct_commitment = payload.ct_commitment;
+
+        // The ledger is permanent and subjects are guessable (emails, user IDs), so it
+        // only ever sees a salted reference whose salt is destroyed with the DEK.
+        let mut salt = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut salt);
+        wrapped_dek.subject_salt = Some(Box::new(wrap_secret(&self.kek, &salt)?));
+        let subject_ref = blind_subject(&salt, &subject_ref);
+        salt.zeroize();
 
         let mut vault = RetentionVault::new(&vault_id, controller);
         vault.seal(
@@ -518,6 +529,27 @@ impl ErasureStore {
         self.ledger
             .issue_signed_certificate(pos.leaf_index, &sk)
             .ok_or(StoreError::CertificateIssueFailed)
+    }
+
+    /// The reference under which `subject` appears for this vault. Records sealed
+    /// before salting, and shredded ones, have no salt and return `subject` unchanged.
+    fn subject_ref_for(&self, vault_id: &str, subject: [u8; 32]) -> Result<[u8; 32], StoreError> {
+        let Some(wrapped) = self
+            .wrapped_deks
+            .get(vault_id)
+            .and_then(|dek| dek.subject_salt.as_deref())
+        else {
+            return Ok(subject);
+        };
+        let mut raw = unwrap_secret(&self.kek, wrapped)?;
+        let mut salt: [u8; 32] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| CryptoShredError::DecryptFailed)?;
+        raw.zeroize();
+        let blinded = blind_subject(&salt, &subject);
+        salt.zeroize();
+        Ok(blinded)
     }
 
     /// Clone ciphertext payload + wrapped DEK for async external KMS unwrapping.
@@ -781,6 +813,11 @@ impl ErasureStore {
         dsar_ticket_id: Option<String>,
         now: u64,
     ) -> Result<DispositionCertificate, StoreError> {
+        let caller = if caller == self.controller_id()? {
+            caller
+        } else {
+            self.subject_ref_for(vault_id, caller)?
+        };
         let vault = self
             .vaults
             .get_mut(vault_id)

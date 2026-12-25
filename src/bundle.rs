@@ -215,21 +215,12 @@ pub fn build_evidence_bundle(
         }
     }
 
-    let roots = ledger.roots_at(
-        &ledger
-            .timestamp_anchors
-            .iter()
-            .map(|a| a.anchored_leaf_count)
-            .collect(),
-    );
     let timestamp_anchors: Vec<AnchorStatusEntry> = ledger
         .timestamp_anchors
         .iter()
         .cloned()
         .map(|anchor| {
-            let imprint_valid = roots.get(&anchor.anchored_leaf_count)
-                == Some(&anchor.anchored_root)
-                && is_external_anchor(&anchor);
+            let imprint_valid = ledger.owns_anchor(&anchor) && is_external_anchor(&anchor);
             AnchorStatusEntry {
                 anchor,
                 imprint_valid,

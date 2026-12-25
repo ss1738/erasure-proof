@@ -197,6 +197,7 @@ impl VaultTransitProvider {
             nonce: [0u8; 12],
             provider: Some(KekProviderKind::VaultTransit.as_str().into()),
             key_ref: Some(format!("{}/{}", self.mount, self.key_name)),
+            subject_salt: None,
         })
     }
 
@@ -344,6 +345,7 @@ impl AwsKmsProvider {
             nonce: [0u8; 12],
             provider: Some(KekProviderKind::AwsKms.as_str().into()),
             key_ref: Some(self.key_id.clone()),
+            subject_salt: None,
         })
     }
 

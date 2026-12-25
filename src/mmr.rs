@@ -78,7 +78,21 @@ impl MerkleMountainRange {
 
     /// Compute the MMR root by bagging peaks right-to-left.
     pub fn root(&self) -> [u8; 32] {
-        let peaks = self.peak_hashes();
+        self.bagged_root(self.leaf_count)
+    }
+
+    /// Root as it was when the MMR held `leaf_count` leaves (`None` if zero or too many).
+    pub fn root_at(&self, leaf_count: u64) -> Option<[u8; 32]> {
+        (1..=self.leaf_count)
+            .contains(&leaf_count)
+            .then(|| self.bagged_root(leaf_count))
+    }
+
+    fn bagged_root(&self, leaf_count: u64) -> [u8; 32] {
+        let peaks: Vec<_> = peak_positions(leaf_count)
+            .iter()
+            .map(|&pos| self.nodes[pos as usize])
+            .collect();
         bag_peaks(&peaks)
     }
 
@@ -89,14 +103,18 @@ impl MerkleMountainRange {
 
     /// Generate an O(log n) inclusion proof for `leaf_index`.
     pub fn prove(&self, leaf_index: u64) -> Option<MMRProof> {
-        if leaf_index >= self.leaf_count {
+        self.prove_at(leaf_index, self.leaf_count)
+    }
+
+    /// Prove inclusion against the root the MMR had at `leaf_count` leaves.
+    pub fn prove_at(&self, leaf_index: u64, leaf_count: u64) -> Option<MMRProof> {
+        if leaf_index >= leaf_count || leaf_count > self.leaf_count {
             return None;
         }
 
         let node_pos = leaf_index_to_node_pos(leaf_index);
-        if node_pos >= self.nodes.len() as u64 {
-            return None;
-        }
+        // Nodes are append-only, so the earlier MMR is a prefix of this one.
+        let mmr_size = leaf_index_to_node_pos(leaf_count);
 
         let mut siblings = Vec::new();
         let mut pos = node_pos;
@@ -111,7 +129,7 @@ impl MerkleMountainRange {
                 (pos - subtree_size, pos + 1)
             };
 
-            if parent_pos >= self.nodes.len() as u64 || sibling_pos >= self.nodes.len() as u64 {
+            if parent_pos >= mmr_size || sibling_pos >= mmr_size {
                 break;
             }
 
@@ -120,7 +138,7 @@ impl MerkleMountainRange {
             height += 1;
         }
 
-        let all_peaks = self.peak_positions();
+        let all_peaks = peak_positions(leaf_count);
         let mut peak_hashes = Vec::new();
         let mut peak_index = 0;
 
@@ -134,7 +152,7 @@ impl MerkleMountainRange {
 
         Some(MMRProof {
             leaf_index,
-            mmr_size: self.nodes.len() as u64,
+            mmr_size,
             siblings,
             peak_hashes,
             peak_index,
@@ -188,36 +206,29 @@ impl MerkleMountainRange {
 
         bag_peaks(&all_peaks) == *expected_root
     }
+}
 
-    fn peak_hashes(&self) -> Vec<[u8; 32]> {
-        self.peak_positions()
-            .iter()
-            .map(|&pos| self.nodes[pos as usize])
-            .collect()
-    }
+fn peak_positions(leaf_count: u64) -> Vec<u64> {
+    let mut peaks = Vec::new();
+    let mut remaining = leaf_count;
+    let mut node_offset = 0u64;
+    let mut height = 63 - leaf_count.max(1).leading_zeros();
 
-    fn peak_positions(&self) -> Vec<u64> {
-        let mut peaks = Vec::new();
-        let mut remaining = self.leaf_count;
-        let mut node_offset = 0u64;
-        let mut height = 63 - self.leaf_count.max(1).leading_zeros();
-
-        loop {
-            let subtree_leaves = 1u64 << height;
-            if remaining >= subtree_leaves {
-                let subtree_nodes = (subtree_leaves << 1) - 1;
-                peaks.push(node_offset + subtree_nodes - 1);
-                node_offset += subtree_nodes;
-                remaining -= subtree_leaves;
-            }
-            if height == 0 {
-                break;
-            }
-            height -= 1;
+    loop {
+        let subtree_leaves = 1u64 << height;
+        if remaining >= subtree_leaves {
+            let subtree_nodes = (subtree_leaves << 1) - 1;
+            peaks.push(node_offset + subtree_nodes - 1);
+            node_offset += subtree_nodes;
+            remaining -= subtree_leaves;
         }
-
-        peaks
+        if height == 0 {
+            break;
+        }
+        height -= 1;
     }
+
+    peaks
 }
 
 fn hash_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
