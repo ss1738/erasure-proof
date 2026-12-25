@@ -1,0 +1,499 @@
+//! Regression tests for defects found in the v0.4.0 review.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use axum::{routing::post, Router};
+use erasure_proof::{
+    anchor_rfc3161, build_evidence_bundle, derive_kek, load_sqlite_audit_ledger, load_sqlite_store,
+    router, save_sqlite_store, sha256_digest, sign_aws_sigv4_with_token, AppState,
+    DispositionCertificate, DispositionEvent, ErasureStore, SealPolicy, SqlitePaths, StorePaths,
+    TimestampAnchor, TimestampProvider,
+};
+use rusqlite::Connection;
+
+const KEK: &str = "regression-master-kek";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("ep-reg-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn subject() -> [u8; 32] {
+    *blake3::hash(b"user").as_bytes()
+}
+
+fn new_store() -> ErasureStore {
+    ErasureStore::new_with_kek(derive_kek(KEK)).unwrap()
+}
+
+fn seal(store: &mut ErasureStore, id: &str, window: (u64, u64), parents: &[&str]) {
+    store
+        .seal_record(id, subject(), SealPolicy::default(), b"secret", window)
+        .unwrap();
+    store
+        .set_parent_ids(id, parents.iter().map(|p| p.to_string()).collect())
+        .unwrap();
+}
+
+fn shred_count(store: &ErasureStore, id: &str) -> usize {
+    store
+        .ledger
+        .events()
+        .iter()
+        .filter(|(e, _)| matches!(e, DispositionEvent::ShredTriggered { vault_id, .. } if vault_id == id))
+        .count()
+}
+
+async fn serve(state: AppState) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+    addr
+}
+
+fn cli(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_erasure-proof"))
+        .env_remove("ERASURE_API_TOKEN")
+        .env_remove("ERASURE_APPROVER_TOKENS")
+        .env("ERASURE_KEK", KEK)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+// ---- vault identity ----
+
+#[test]
+fn shredded_vault_id_cannot_be_reused() {
+    let mut store = new_store();
+    seal(&mut store, "v", (10, 900), &[]);
+    store.withdraw_and_shred("v", subject(), None, 20).unwrap();
+    // Reuse would let the next load's reconciliation destroy the new record's DEK.
+    let reused = store.seal_record("v", subject(), SealPolicy::default(), b"new", (30, 900));
+    assert!(reused.is_err());
+}
+
+#[test]
+fn active_vault_id_cannot_be_overwritten() {
+    let mut store = new_store();
+    seal(&mut store, "v", (10, 900), &[]);
+    let second = store.seal_record("v", subject(), SealPolicy::default(), b"other", (30, 900));
+    assert!(second.is_err());
+    assert_eq!(store.decrypt_record("v").unwrap(), b"secret");
+}
+
+// ---- deadlines and lineage ----
+
+#[test]
+fn withdrawn_vault_is_not_shredded_again_at_its_deadline() {
+    let mut store = new_store();
+    seal(&mut store, "v", (10, 900), &[]);
+    store
+        .withdraw_and_shred("v", subject(), Some("T-1".into()), 20)
+        .unwrap();
+    assert!(store.check_deadlines(1000).unwrap().is_empty());
+    assert_eq!(shred_count(&store, "v"), 1);
+}
+
+#[test]
+fn cascade_reaches_grandchildren_of_an_already_shredded_child() {
+    let mut store = new_store();
+    seal(&mut store, "root", (10, 9000), &[]);
+    seal(&mut store, "mid", (10, 9000), &["root"]);
+    seal(&mut store, "leaf", (10, 9000), &["mid"]);
+    store.withdraw_and_shred("mid", subject(), None, 20).unwrap();
+    store.withdraw_and_shred("root", subject(), None, 30).unwrap();
+    store
+        .cascade_shred_descendants("root", None, None, None, 30)
+        .unwrap();
+    assert!(store.decrypt_record("leaf").is_err());
+}
+
+#[test]
+fn cli_withdraw_cascades_to_derived_vaults() {
+    let dir = TempDir::new("cli-cascade");
+    let base = dir.path().join("store.json");
+    let mut store = new_store();
+    seal(&mut store, "root", (10, 9_000_000_000), &[]);
+    seal(&mut store, "summary", (10, 9_000_000_000), &["root"]);
+    store.save(&base).unwrap();
+    let state = base.to_str().unwrap();
+    assert!(cli(&["--state", state, "withdraw", "--id", "root"]).status.success());
+    let out = cli(&["--state", state, "decrypt", "--id", "summary"]);
+    assert!(!out.status.success(), "derived record still readable");
+}
+
+// ---- HTTP API ----
+
+#[tokio::test]
+async fn api_refuses_future_deadline_sweep() {
+    let dir = TempDir::new("future");
+    let mut store = new_store();
+    seal(&mut store, "v", (10, 9_000_000_000), &[]);
+    let state = AppState::new(store, dir.path().join("s.json"), None);
+    let shared = state.store.clone();
+    let addr = serve(state).await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/deadlines/check"))
+        .json(&serde_json::json!({ "now": 9_000_000_001u64 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 400);
+    assert!(shared.lock().unwrap().decrypt_record("v").is_ok());
+}
+
+#[tokio::test]
+async fn api_does_not_decrypt_past_retention_deadline() {
+    let dir = TempDir::new("expired");
+    let mut store = new_store();
+    seal(&mut store, "v", (10, 20), &[]);
+    let addr = serve(AppState::new(store, dir.path().join("s.json"), None)).await;
+    let resp = reqwest::get(format!("http://{addr}/vaults/v/decrypt")).await.unwrap();
+    assert_eq!(resp.status().as_u16(), 410);
+}
+
+#[tokio::test]
+async fn api_rejects_overflowing_ttl_and_stays_up() {
+    let dir = TempDir::new("ttl");
+    let addr = serve(AppState::new(new_store(), dir.path().join("s.json"), None)).await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/vaults/seal"))
+        .json(&serde_json::json!({ "id": "v", "subject": "u", "ttl_secs": u64::MAX, "data": "d" }))
+        .send()
+        .await;
+    let health = reqwest::get(format!("http://{addr}/health")).await.unwrap();
+    assert_eq!(health.status().as_u16(), 200, "server lock poisoned");
+    assert_eq!(resp.unwrap().status().as_u16(), 400);
+}
+
+#[tokio::test]
+async fn api_cascade_certificates_carry_the_normalised_ticket() {
+    let dir = TempDir::new("ticket");
+    let mut store = new_store();
+    seal(&mut store, "root", (10, 9_000_000_000), &[]);
+    seal(&mut store, "summary", (10, 9_000_000_000), &["root"]);
+    let state = AppState::new(store, dir.path().join("s.json"), None);
+    let shared = state.store.clone();
+    let addr = serve(state).await;
+    reqwest::Client::new()
+        .post(format!("http://{addr}/vaults/root/withdraw"))
+        .json(&serde_json::json!({ "dsar_ticket_id": " T-1 " }))
+        .send()
+        .await
+        .unwrap();
+    let store = shared.lock().unwrap();
+    let bundle = build_evidence_bundle(&store.ledger, None, Some("T-1".into()), 1).unwrap();
+    assert_eq!(bundle.summary.shreds_executed, 2);
+}
+
+#[test]
+fn serve_refuses_public_bind_with_blank_tokens() {
+    for var in ["ERASURE_API_TOKEN", "ERASURE_APPROVER_TOKENS"] {
+        let dir = TempDir::new(var);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_erasure-proof"))
+            .env_remove("ERASURE_API_TOKEN")
+            .env_remove("ERASURE_APPROVER_TOKENS")
+            .env("ERASURE_KEK", KEK)
+            .env(var, "")
+            .args(["--state", dir.path().join("s.json").to_str().unwrap()])
+            .args(["serve", "--bind", "0.0.0.0:0"])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let exited = child.try_wait().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(exited.is_some_and(|s| !s.success()), "{var}=\"\" served without auth");
+    }
+}
+
+// ---- evidence bundle ----
+
+fn satisfied(store: &ErasureStore, ticket: Option<&str>, framework: &str) -> bool {
+    build_evidence_bundle(&store.ledger, None, ticket.map(Into::into), 1)
+        .unwrap()
+        .compliance_checks
+        .iter()
+        .find(|c| c.framework.contains(framework))
+        .unwrap()
+        .satisfied
+}
+
+fn anchor(provider: TimestampProvider, root: [u8; 32], leaves: u64) -> TimestampAnchor {
+    TimestampAnchor {
+        provider,
+        endpoint: "x".into(),
+        anchored_root: root,
+        anchored_leaf_count: leaves,
+        message_imprint_sha256: Some(sha256_digest(&root)),
+        token_der_hex: None,
+        rekor_log_index: None,
+        rekor_uuid: None,
+        gen_time_unix: None,
+        anchored_at_local: 1,
+    }
+}
+
+#[test]
+fn bundle_for_unknown_ticket_does_not_pass() {
+    let mut store = new_store();
+    seal(&mut store, "v", (10, 900), &[]);
+    assert!(!satisfied(&store, Some("NO-SUCH-TICKET"), "GDPR"));
+    assert!(!satisfied(&store, Some("NO-SUCH-TICKET"), "NIST"));
+}
+
+#[test]
+fn bundle_gdpr_check_fails_when_any_withdrawal_lacks_a_ticket() {
+    let mut store = new_store();
+    seal(&mut store, "a", (10, 900), &[]);
+    seal(&mut store, "b", (10, 900), &[]);
+    store
+        .withdraw_and_shred("a", subject(), Some("T-1".into()), 20)
+        .unwrap();
+    store.withdraw_and_shred("b", subject(), None, 20).unwrap();
+    assert!(!satisfied(&store, None, "GDPR"));
+}
+
+#[test]
+fn bundle_rejects_local_clock_and_foreign_anchors() {
+    let mut store = new_store();
+    seal(&mut store, "a", (10, 900), &[]);
+    let mut local = anchor(TimestampProvider::LocalClockUnverified, store.ledger.root(), 1);
+    local.message_imprint_sha256 = None;
+    store.ledger.record_anchor(local);
+    store
+        .ledger
+        .record_anchor(anchor(TimestampProvider::Rfc3161Tsa, [7u8; 32], 1));
+    assert!(!satisfied(&store, None, "Timestamping"));
+}
+
+#[tokio::test]
+async fn tsa_reply_without_a_token_is_not_recorded_as_an_anchor() {
+    let app = Router::new().route(
+        "/",
+        post(|| async { vec![0x30u8, 0x05, 0x30, 0x03, 0x02, 0x01, 0x00] }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    assert!(anchor_rfc3161(&format!("http://{addr}/"), [1u8; 32], 1, 1).await.is_err());
+}
+
+// ---- storage ----
+
+#[test]
+fn auditing_a_missing_ledger_fails_and_creates_nothing() {
+    let dir = TempDir::new("missing");
+    let db = dir.path().join("ledger.db");
+    assert!(load_sqlite_audit_ledger(&db).is_err());
+    assert!(!db.exists());
+}
+
+#[test]
+fn stale_sqlite_writer_cannot_resurrect_a_dek() {
+    let dir = TempDir::new("writers");
+    let paths = SqlitePaths::in_dir(dir.path());
+    let mut server = new_store();
+    seal(&mut server, "v", (10, 900), &[]);
+    save_sqlite_store(&server, &paths).unwrap();
+
+    let mut other = load_sqlite_store(&paths, derive_kek(KEK)).unwrap();
+    other.withdraw_and_shred("v", subject(), None, 20).unwrap();
+    save_sqlite_store(&other, &paths).unwrap();
+
+    seal(&mut server, "w", (30, 900), &[]);
+    let stale = save_sqlite_store(&server, &paths);
+    let deks: i64 = Connection::open(&paths.keystore_db)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM wrapped_deks WHERE vault_id = 'v'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(deks, 0, "shredded DEK written back to keystore.db");
+    assert!(stale.is_err());
+}
+
+#[test]
+fn stale_json_writer_cannot_resurrect_a_dek() {
+    let dir = TempDir::new("json-writers");
+    let paths = StorePaths::from_base(&dir.path().join("s.json"));
+    let mut server = new_store();
+    seal(&mut server, "v", (10, 900), &[]);
+    server.save_to_paths(&paths).unwrap();
+
+    let mut other = ErasureStore::load_from_paths(&paths, derive_kek(KEK)).unwrap();
+    other.withdraw_and_shred("v", subject(), None, 20).unwrap();
+    other.save_to_paths(&paths).unwrap();
+
+    seal(&mut server, "w", (30, 900), &[]);
+    assert!(server.save_to_paths(&paths).is_err());
+    let reloaded = ErasureStore::load_from_paths(&paths, derive_kek(KEK)).unwrap();
+    assert!(reloaded.decrypt_record("v").is_err());
+}
+
+#[test]
+fn shred_evidence_survives_a_crash_before_the_keystore_write() {
+    let dir = TempDir::new("crash");
+    let paths = StorePaths::from_base(&dir.path().join("s.json"));
+    let mut store = new_store();
+    seal(&mut store, "v", (10, 900), &[]);
+    store.save_to_paths(&paths).unwrap();
+    store.withdraw_and_shred("v", subject(), None, 20).unwrap();
+    // Point the keystore at a directory so that step fails, as a crash there would.
+    let broken = StorePaths {
+        keystore_path: dir.path().to_path_buf(),
+        ..paths.clone()
+    };
+    assert!(store.save_to_paths(&broken).is_err());
+
+    let mut recovered = ErasureStore::load_from_paths(&paths, derive_kek(KEK)).unwrap();
+    assert_eq!(shred_count(&recovered, "v"), 1);
+    assert!(recovered.decrypt_record("v").is_err());
+    assert!(recovered.check_deadlines(1000).unwrap().is_empty());
+}
+
+#[test]
+fn edited_sqlite_event_is_detected_on_load() {
+    let dir = TempDir::new("tamper");
+    let paths = SqlitePaths::in_dir(dir.path());
+    let mut store = new_store();
+    seal(&mut store, "victim", (10, 900), &[]);
+    save_sqlite_store(&store, &paths).unwrap();
+    let conn = Connection::open(&paths.ledger_db).unwrap();
+    conn.execute_batch(
+        "DROP TRIGGER events_no_update;
+         UPDATE events SET event_json = replace(event_json, 'victim', 'forged');",
+    )
+    .unwrap();
+    drop(conn);
+    assert!(load_sqlite_audit_ledger(&paths.ledger_db).is_err());
+}
+
+#[test]
+fn edited_json_ledger_event_is_detected_on_load() {
+    let dir = TempDir::new("json-tamper");
+    let paths = StorePaths::from_base(&dir.path().join("s.json"));
+    let mut store = new_store();
+    seal(&mut store, "victim", (10, 900), &[]);
+    store.save_to_paths(&paths).unwrap();
+    let text = std::fs::read_to_string(&paths.ledger_path).unwrap();
+    std::fs::write(&paths.ledger_path, text.replace("victim", "forged")).unwrap();
+    assert!(ErasureStore::load_audit_ledger(&paths.data_path).is_err());
+}
+
+// ---- CLI and deployment ----
+
+#[test]
+fn init_refuses_to_overwrite_an_existing_store() {
+    for mode in ["--state", "--sqlite-dir"] {
+        let dir = TempDir::new(&format!("init{mode}"));
+        let target = dir.path().join("s.json");
+        let target = target.to_str().unwrap();
+        assert!(cli(&[mode, target, "init"]).status.success());
+        assert!(!cli(&[mode, target, "init"]).status.success(), "{mode} store overwritten");
+    }
+}
+
+#[test]
+fn first_kubernetes_start_on_empty_volumes_succeeds() {
+    let dir = TempDir::new("k8s");
+    let root = dir.path().to_str().unwrap();
+    for tier in ["data", "keystore", "ledger"] {
+        std::fs::create_dir(dir.path().join(tier)).unwrap();
+    }
+    let out = cli(&["--sqlite-dir", root, "reconcile-tombstones", "--strict"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!dir.path().join("data/data.db").exists());
+}
+
+#[test]
+fn sqlite_ledger_can_be_audited_from_read_only_media() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("ro #1?");
+    let paths = SqlitePaths::in_dir(dir.path());
+    let mut store = new_store();
+    seal(&mut store, "v", (10, 900), &[]);
+    save_sqlite_store(&store, &paths).unwrap();
+    let ledger_dir = paths.ledger_db.parent().unwrap();
+    std::fs::set_permissions(ledger_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let loaded = load_sqlite_audit_ledger(&paths.ledger_db);
+    std::fs::set_permissions(ledger_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(loaded.unwrap().len(), 1);
+}
+
+// ---- upgrades (fixtures were written by the published v0.1.0 binary) ----
+
+#[test]
+fn v0_1_certificate_still_verifies() {
+    let cert: DispositionCertificate =
+        serde_json::from_str(include_str!("fixtures/v0_1_cert.json")).unwrap();
+    let mut root = [0u8; 32];
+    hex::decode_to_slice(include_str!("fixtures/v0_1_root.txt").trim(), &mut root).unwrap();
+    assert!(cert.verify(&root));
+
+    let mut forged = cert;
+    if let DispositionEvent::ErasureAttested { dsar_ticket_id, .. } = &mut forged.event {
+        *dsar_ticket_id = Some("ADDED-LATER".into());
+    }
+    assert!(!forged.verify(&root), "v0.1 never committed to a ticket");
+}
+
+#[test]
+fn v0_1_store_migrates_to_both_backends() {
+    let kek = derive_kek("legacy-test-kek-123");
+    let dir = TempDir::new("migrate");
+    let paths = StorePaths::from_base(&dir.path().join("s.json"));
+    std::fs::write(&paths.data_path, include_str!("fixtures/v0_1_store.json")).unwrap();
+
+    let store = ErasureStore::load_from_paths(&paths, kek).unwrap();
+    store.save_to_paths(&paths).unwrap();
+    let split = ErasureStore::load_from_paths(&paths, kek).unwrap();
+    assert_eq!(split.decrypt_record("old-2").unwrap(), b"y");
+    assert!(split.decrypt_record("old-1").is_err());
+    assert!(!std::fs::read_to_string(&paths.data_path).unwrap().contains("wrapped_deks"));
+
+    let sqlite = SqlitePaths::in_dir(dir.path().join("db"));
+    save_sqlite_store(&split, &sqlite).unwrap();
+    let migrated = load_sqlite_store(&sqlite, kek).unwrap();
+    assert_eq!(migrated.ledger.root(), split.ledger.root());
+    assert_eq!(migrated.decrypt_record("old-2").unwrap(), b"y");
+}
+
+// ---- AWS SigV4 (expected signatures generated with botocore) ----
+
+#[test]
+fn sigv4_matches_botocore_with_and_without_a_session_token() {
+    let sign = |token| {
+        sign_aws_sigv4_with_token(
+            token,
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "us-east-1",
+            "kms",
+            "kms.us-east-1.amazonaws.com",
+            "TrentService.Encrypt",
+            "20261225T120000Z",
+            "20261225",
+            b"{}",
+        )
+    };
+    assert!(sign(None)
+        .ends_with("ec66f4a78c56197fea7ce44669c9098cd81dbb3cb9abcaa8e4de2330191722f2"));
+    assert!(sign(Some("SESSIONTOKEN"))
+        .ends_with("5f4dfc2fc05fee940dbfaa88175c00593452a12cc5b0eefbb8335969e7802adc"));
+}

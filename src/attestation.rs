@@ -28,7 +28,7 @@ impl ObligationBasis {
         match self {
             Self::GdprArt17 => "EU / UK — GDPR Article 17",
             Self::CcpaAb1008 => "US (California) — CCPA/CPRA & AB 1008",
-            Self::NistProgram => "US / Global — NIST SP 800-88 Rev. 1",
+            Self::NistProgram => "US / Global — NIST SP 800-88 Rev. 2",
             Self::DpdpAct => "India — DPDP Act 2023 §12",
             Self::LgpdArt16 => "Brazil — LGPD Art. 16 / Art. 18",
             Self::Hipaa => "US — HIPAA 45 CFR §164.530 / §164.310(d)(2)",
@@ -56,6 +56,25 @@ pub enum AttestationStatus {
     Open = 1,
     Attested = 2,
     LapsedUnattested = 3,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostShredVerification {
+    pub verified_at: u64,
+    pub ciphertext_intact: bool,
+    pub keystore_entry_absent: bool,
+    pub decrypt_returned_key_shredded: bool,
+    pub random_dek_rejected: bool,
+    pub probe_error: String,
+}
+
+impl PostShredVerification {
+    pub fn passed(&self) -> bool {
+        self.ciphertext_intact
+            && self.keystore_entry_absent
+            && self.decrypt_returned_key_shredded
+            && self.random_dek_rejected
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

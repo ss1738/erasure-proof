@@ -38,7 +38,7 @@ pub struct MMRProof {
 }
 
 /// Append-only Merkle Mountain Range accumulator.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MerkleMountainRange {
     nodes: Vec<[u8; 32]>,
     leaf_count: u64,

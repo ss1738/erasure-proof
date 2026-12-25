@@ -1,5 +1,8 @@
 /target
 *.json
+!sdks/typescript/package.json
+!tests/fixtures/*.json
 *.json.tmp
+__pycache__/
 .env
 .DS_Store

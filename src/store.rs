@@ -1,12 +1,15 @@
-//! Atomic JSON-backed state store with KEK-wrapped secrets.
+//! 3-way split persistence separating:
+//! 1. App/Backup store (`<state>.json`) — ciphertexts, vaults, attestations (safe in 7-year WORM backups)
+//! 2. Ephemeral Keystore (`<state>.keystore.json`, mode `0600`) — KEK-wrapped DEKs & signing key (EXCLUDED from WORM backups)
+//! 3. Immutable Audit Ledger (`<state>.ledger.json`) — BLAKE3 MMR, disposition events, public key, timestamp anchors (WORM-archived forever)
 //!
-//! Neither the controller Ed25519 signing key nor any per-record DEK is ever
-//! written to disk in plaintext — all secrets are AES-256-GCM wrapped under
-//! the caller-supplied master KEK.
+//! On load, the ephemeral keystore is reconciled against the immutable audit
+//! ledger so restoring a stale keystore backup can never resurrect shredded DEKs.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use ed25519_dalek::SigningKey;
 use rand::RngCore;
@@ -15,14 +18,17 @@ use thiserror::Error;
 use zeroize::Zeroize;
 
 use crate::attestation::{
-    AttestationError, ErasureAttestation, NegativeProof, ObligationBasis, SanitizationMethod,
+    AttestationError, ErasureAttestation, NegativeProof, ObligationBasis, PostShredVerification,
+    SanitizationMethod,
 };
 use crate::crypto_shred::{
-    decrypt_with_dek, encrypt_with_new_dek, unwrap_secret, wrap_secret, CryptoShredError,
-    DataEncryptionKey, SealedPayload, WrappedSecret,
+    commit_ciphertext, decrypt_with_dek, encrypt_with_new_dek, unwrap_secret, wrap_secret,
+    CryptoShredError, DataEncryptionKey, SealedPayload, WrappedSecret,
 };
 use crate::ledger::{DispositionCertificate, DispositionEvent, DispositionLedger};
-use crate::vault::{LawfulBasis, RetentionVault, SealVaultParams, VaultError};
+use crate::vault::{LawfulBasis, RetentionVault, SealVaultParams, ShredTrigger, VaultError};
+
+const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -40,19 +46,141 @@ pub enum StoreError {
     Crypto(#[from] CryptoShredError),
     #[error("failed to issue disposition certificate")]
     CertificateIssueFailed,
+    #[error("ephemeral keystore missing (all DEKs permanently unavailable)")]
+    KeystoreMissing,
+    #[error("backup resurrection blocked: shredded vault DEKs found in keystore: {0}")]
+    ResurrectionBlocked(String),
+    #[error("vault ID already used: {0} (IDs are single-use, even after shredding)")]
+    VaultIdInUse(String),
+    #[error("retention period has ended for vault: {0}")]
+    RetentionExpired(String),
+    #[error("ledger failed its integrity check: an event does not match its recorded hash")]
+    LedgerTampered,
+    #[error("ledger on disk was changed by another process; reload before writing")]
+    LedgerConflict,
+}
+
+/// Physical file locations for the 3-way split store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorePaths {
+    pub data_path: PathBuf,
+    pub keystore_path: PathBuf,
+    pub ledger_path: PathBuf,
+}
+
+impl StorePaths {
+    pub fn from_base(state_path: &Path) -> Self {
+        Self {
+            data_path: state_path.to_path_buf(),
+            keystore_path: keystore_path_for(state_path),
+            ledger_path: ledger_path_for(state_path),
+        }
+    }
+
+    /// True if any of the three files is present.
+    pub fn any_exists(&self) -> bool {
+        self.data_path.exists() || self.keystore_path.exists() || self.ledger_path.exists()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealPolicy {
+    pub lawful_basis: LawfulBasis,
+    pub obligation_basis: ObligationBasis,
+    pub require_dual_control: bool,
+    pub require_dsar_ticket: bool,
+}
+
+impl Default for SealPolicy {
+    fn default() -> Self {
+        Self {
+            lawful_basis: LawfulBasis::Consent,
+            obligation_basis: ObligationBasis::Iso27001,
+            require_dual_control: false,
+            require_dsar_ticket: false,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
+struct DataStoreFile {
+    #[serde(default = "schema_v2")]
+    schema_version: u32,
+    #[serde(default = "role_data")]
+    store_role: String,
+    vaults: BTreeMap<String, RetentionVault>,
+    attestations: BTreeMap<String, ErasureAttestation>,
+    payloads: BTreeMap<String, SealedPayload>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeystoreFile {
+    #[serde(default = "schema_v2")]
+    schema_version: u32,
+    #[serde(default = "role_keystore")]
+    store_role: String,
+    #[serde(default = "policy_never_backup")]
+    backup_policy: String,
+    wrapped_signing_key: WrappedSecret,
+    wrapped_deks: BTreeMap<String, WrappedSecret>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LedgerFile {
+    #[serde(default = "schema_v2")]
+    schema_version: u32,
+    #[serde(default = "role_ledger")]
+    store_role: String,
+    #[serde(default = "policy_worm_archive")]
+    backup_policy: String,
+    ledger: DispositionLedger,
+}
+
+/// Legacy v1/v2-partial payload used solely for backwards-compatible migration on load.
+#[derive(Deserialize)]
+struct LegacyDataFile {
+    ledger: DispositionLedger,
+    vaults: BTreeMap<String, RetentionVault>,
+    attestations: BTreeMap<String, ErasureAttestation>,
+    payloads: BTreeMap<String, SealedPayload>,
+    /// v0.1 kept its keystore in the same file.
+    #[serde(default)]
+    wrapped_signing_key: Option<WrappedSecret>,
+    #[serde(default)]
+    wrapped_deks: BTreeMap<String, WrappedSecret>,
+}
+
+fn schema_v2() -> u32 {
+    SCHEMA_VERSION
+}
+fn role_data() -> String {
+    "app-backup-ciphertexts".into()
+}
+fn role_keystore() -> String {
+    "ephemeral-keystore".into()
+}
+fn role_ledger() -> String {
+    "immutable-audit-ledger".into()
+}
+fn policy_never_backup() -> String {
+    "DO_NOT_BACKUP_TO_WORM".into()
+}
+fn policy_worm_archive() -> String {
+    "WORM_ARCHIVE_FOREVER".into()
+}
+
 pub struct ErasureStore {
-    #[serde(skip)]
     kek: [u8; 32],
-    pub wrapped_signing_key: WrappedSecret,
+    pub wrapped_signing_key: Option<WrappedSecret>,
     pub ledger: DispositionLedger,
     pub vaults: BTreeMap<String, RetentionVault>,
     pub attestations: BTreeMap<String, ErasureAttestation>,
     pub payloads: BTreeMap<String, SealedPayload>,
-    /// Keystore: DEKs are AES-256-GCM wrapped under `kek` and removed on shred.
+    /// Stored strictly inside the isolated ephemeral keystore file.
     pub wrapped_deks: BTreeMap<String, WrappedSecret>,
+    /// Vault IDs whose DEKs were detected in a restored keystore backup despite
+    /// already being shredded in the WORM audit ledger — scrubbed immediately on load.
+    pub resurrections_blocked: Vec<String>,
 }
 
 impl Drop for ErasureStore {
@@ -61,47 +189,272 @@ impl Drop for ErasureStore {
     }
 }
 
+pub fn keystore_path_for(state_path: &Path) -> PathBuf {
+    let name = match state_path.file_stem().and_then(|s| s.to_str()) {
+        Some(stem) => format!("{stem}.keystore.json"),
+        None => {
+            let mut n = state_path
+                .file_name()
+                .map(|x| x.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "erasure-store".into());
+            n.push_str(".keystore.json");
+            n
+        }
+    };
+    state_path.with_file_name(name)
+}
+
+pub fn ledger_path_for(state_path: &Path) -> PathBuf {
+    let name = match state_path.file_stem().and_then(|s| s.to_str()) {
+        Some(stem) => format!("{stem}.ledger.json"),
+        None => {
+            let mut n = state_path
+                .file_name()
+                .map(|x| x.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "erasure-store".into());
+            n.push_str(".ledger.json");
+            n
+        }
+    };
+    state_path.with_file_name(name)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], restrict_perms: bool) -> Result<(), StoreError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "store".into());
+    let nonce: u32 = rand::random();
+    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{nonce:08x}", std::process::id()));
+
+    {
+        let mut f = File::create(&tmp)?;
+        #[cfg(unix)]
+        if restrict_perms {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+
+    fs::rename(&tmp, path)?;
+
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn zeroize_wrapped(mut w: WrappedSecret) {
+    w.ciphertext.zeroize();
+    w.nonce.zeroize();
+}
+
 impl ErasureStore {
     pub fn new_with_kek(kek: [u8; 32]) -> Result<Self, StoreError> {
         let mut sk = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut sk);
+        let signing_key = SigningKey::from_bytes(&sk);
+        let pubkey = signing_key.verifying_key().to_bytes();
         let wrapped_signing_key = wrap_secret(&kek, &sk)?;
         sk.zeroize();
+
+        let mut ledger = DispositionLedger::new();
+        ledger.controller_pubkey = Some(pubkey);
+
         Ok(Self {
             kek,
-            wrapped_signing_key,
-            ledger: DispositionLedger::new(),
+            wrapped_signing_key: Some(wrapped_signing_key),
+            ledger,
             vaults: BTreeMap::new(),
             attestations: BTreeMap::new(),
             payloads: BTreeMap::new(),
             wrapped_deks: BTreeMap::new(),
+            resurrections_blocked: Vec::new(),
         })
     }
 
-    pub fn load(path: &Path, kek: [u8; 32]) -> Result<Self, StoreError> {
-        let bytes = fs::read(path)?;
-        let mut store: Self = serde_json::from_slice(&bytes)?;
-        store.kek = kek;
-        // Verify KEK can unwrap the controller signing key immediately on load.
-        let _ = store.signing_key()?;
+    /// Reconstruct an `ErasureStore` from pre-loaded components (used by storage backends).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        kek: [u8; 32],
+        wrapped_signing_key: WrappedSecret,
+        ledger: DispositionLedger,
+        vaults: BTreeMap<String, RetentionVault>,
+        attestations: BTreeMap<String, ErasureAttestation>,
+        payloads: BTreeMap<String, SealedPayload>,
+        wrapped_deks: BTreeMap<String, WrappedSecret>,
+    ) -> Result<Self, StoreError> {
+        let mut store = Self {
+            kek,
+            wrapped_signing_key: Some(wrapped_signing_key),
+            ledger,
+            vaults,
+            attestations,
+            payloads,
+            wrapped_deks,
+            resurrections_blocked: Vec::new(),
+        };
+        let pubkey = store.controller_id()?;
+        if store.ledger.controller_pubkey.is_none() {
+            store.ledger.controller_pubkey = Some(pubkey);
+        }
         Ok(store)
     }
 
+    pub fn load(path: &Path, kek: [u8; 32]) -> Result<Self, StoreError> {
+        Self::load_from_paths(&StorePaths::from_base(path), kek)
+    }
+
+    /// Load the 3-way split store from explicit physical paths.
+    /// Reconciles the ephemeral keystore against the immutable audit ledger
+    /// and immediately scrubs any resurrected DEKs from stale backups.
+    pub fn load_from_paths(paths: &StorePaths, kek: [u8; 32]) -> Result<Self, StoreError> {
+        let data_bytes = fs::read(&paths.data_path)?;
+        let mut embedded_keystore = None;
+        let (ledger, vaults, attestations, payloads) = if paths.ledger_path.exists() {
+            let data: DataStoreFile = serde_json::from_slice(&data_bytes)?;
+            let ledger_bytes = fs::read(&paths.ledger_path)?;
+            let lf: LedgerFile = serde_json::from_slice(&ledger_bytes)?;
+            (lf.ledger, data.vaults, data.attestations, data.payloads)
+        } else {
+            // Backwards-compatible migration from pre-split data+ledger JSON file.
+            let legacy: LegacyDataFile = serde_json::from_slice(&data_bytes)?;
+            embedded_keystore = legacy
+                .wrapped_signing_key
+                .map(|key| (key, legacy.wrapped_deks));
+            (legacy.ledger, legacy.vaults, legacy.attestations, legacy.payloads)
+        };
+        if !ledger.verify_integrity() {
+            return Err(StoreError::LedgerTampered);
+        }
+
+        let (wrapped_signing_key, wrapped_deks) = if paths.keystore_path.exists() {
+            let ks_bytes = fs::read(&paths.keystore_path)?;
+            let ks: KeystoreFile = serde_json::from_slice(&ks_bytes)?;
+            (ks.wrapped_signing_key, ks.wrapped_deks)
+        } else {
+            embedded_keystore.ok_or(StoreError::KeystoreMissing)?
+        };
+
+        // Fails fast if the KEK is wrong and backfills the ledger pubkey if migrating.
+        let mut store = Self::from_parts(
+            kek,
+            wrapped_signing_key,
+            ledger,
+            vaults,
+            attestations,
+            payloads,
+            wrapped_deks,
+        )?;
+        store.reconcile_tombstones();
+        Ok(store)
+    }
+
+    /// Load the 3-way split store in strict mode, returning `ResurrectionBlocked`
+    /// if a stale keystore backup still holds any previously shredded DEK.
+    pub fn load_strict(paths: &StorePaths, kek: [u8; 32]) -> Result<Self, StoreError> {
+        let store = Self::load_from_paths(paths, kek)?;
+        if !store.resurrections_blocked.is_empty() {
+            return Err(StoreError::ResurrectionBlocked(
+                store.resurrections_blocked.join(", "),
+            ));
+        }
+        Ok(store)
+    }
+
+    /// Load ONLY the WORM audit ledger directly from a ledger path or legacy base path.
+    /// Useful for independent auditors verifying certificates after keystore destruction.
+    pub fn load_audit_ledger(path: &Path) -> Result<DispositionLedger, StoreError> {
+        let ledger_path = ledger_path_for(path);
+        let candidate = if ledger_path.exists() {
+            ledger_path
+        } else {
+            path.to_path_buf()
+        };
+        let bytes = fs::read(&candidate)?;
+        // A v0.1 data file also parses as `LedgerFile`, which ignores the other fields.
+        let file: LedgerFile = serde_json::from_slice(&bytes)?;
+        if !file.ledger.verify_integrity() {
+            return Err(StoreError::LedgerTampered);
+        }
+        Ok(file.ledger)
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), StoreError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+        self.save_to_paths(&StorePaths::from_base(path))
+    }
+
+    /// Persist all three physically isolated stores, each written atomically with `fsync`.
+    ///
+    /// The ledger goes first: if a crash follows, loading reconciles the keystore
+    /// against it. The other order could destroy a DEK and lose the evidence.
+    pub fn save_to_paths(&self, paths: &StorePaths) -> Result<(), StoreError> {
+        // 1. Immutable Audit Ledger (WORM-archived forever — ZERO DEKs, ZERO ciphertexts).
+        if paths.ledger_path.exists() {
+            let on_disk: LedgerFile = serde_json::from_slice(&fs::read(&paths.ledger_path)?)?;
+            if !self.ledger.extends(&on_disk.ledger) {
+                return Err(StoreError::LedgerConflict);
             }
         }
-        let tmp = path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(self)?;
-        fs::write(&tmp, bytes)?;
-        fs::rename(tmp, path)?;
-        Ok(())
+        let ledger_file = LedgerFile {
+            schema_version: SCHEMA_VERSION,
+            store_role: role_ledger(),
+            backup_policy: policy_worm_archive(),
+            ledger: serde_json::from_slice(&serde_json::to_vec(&self.ledger)?)?,
+        };
+        let ledger_bytes = serde_json::to_vec_pretty(&ledger_file)?;
+        write_atomic(&paths.ledger_path, &ledger_bytes, false)?;
+
+        // 2. Ephemeral Keystore (mode 0600 — EXCLUDED from WORM backups).
+        self.save_keystore(&paths.keystore_path)?;
+
+        // 3. App/Backup store (ciphertexts, vaults, attestations — ZERO keys, ZERO ledger).
+        let data_file = DataStoreFile {
+            schema_version: SCHEMA_VERSION,
+            store_role: role_data(),
+            vaults: self.vaults.clone(),
+            attestations: self.attestations.clone(),
+            payloads: self.payloads.clone(),
+        };
+        let data_bytes = serde_json::to_vec_pretty(&data_file)?;
+        write_atomic(&paths.data_path, &data_bytes, false)
+    }
+
+    /// Persist only the ephemeral keystore (e.g., immediately after scrubbing resurrected keys).
+    pub fn save_keystore(&self, path: &Path) -> Result<(), StoreError> {
+        let ks = KeystoreFile {
+            schema_version: SCHEMA_VERSION,
+            store_role: role_keystore(),
+            backup_policy: policy_never_backup(),
+            wrapped_signing_key: self
+                .wrapped_signing_key
+                .clone()
+                .ok_or(CryptoShredError::DecryptFailed)?,
+            wrapped_deks: self.wrapped_deks.clone(),
+        };
+        let ks_bytes = serde_json::to_vec_pretty(&ks)?;
+        write_atomic(path, &ks_bytes, true)
     }
 
     pub fn signing_key(&self) -> Result<SigningKey, StoreError> {
-        let mut sk_bytes = unwrap_secret(&self.kek, &self.wrapped_signing_key)?;
+        let wrapped = self
+            .wrapped_signing_key
+            .as_ref()
+            .ok_or(CryptoShredError::DecryptFailed)?;
+        let mut sk_bytes = unwrap_secret(&self.kek, wrapped)?;
         let arr: [u8; 32] = sk_bytes
             .as_slice()
             .try_into()
@@ -114,23 +467,24 @@ impl ErasureStore {
         Ok(self.signing_key()?.verifying_key().to_bytes())
     }
 
-    /// Encrypt plaintext with a fresh DEK, wrap DEK under KEK, seal vault, and log to MMR.
-    pub fn seal_record(
+    /// Seal a vault with a caller-provided `(SealedPayload, WrappedSecret)` so external
+    /// KMS providers (Vault Transit / AWS KMS) can wrap the DEK asynchronously.
+    pub fn seal_record_with_wrapped_dek(
         &mut self,
         vault_id: impl Into<String>,
         subject_ref: [u8; 32],
-        lawful_basis: LawfulBasis,
-        obligation_basis: ObligationBasis,
-        plaintext: &[u8],
+        policy: SealPolicy,
+        payload: SealedPayload,
+        wrapped_dek: WrappedSecret,
         window: (u64, u64),
     ) -> Result<DispositionCertificate, StoreError> {
         let (now, expires_at) = window;
         let vault_id = vault_id.into();
+        if self.vaults.contains_key(&vault_id) || self.ledger.contains_vault(&vault_id) {
+            return Err(StoreError::VaultIdInUse(vault_id));
+        }
         let controller = self.controller_id()?;
-        let (payload, dek) = encrypt_with_new_dek(plaintext)?;
         let ct_commitment = payload.ct_commitment;
-        let wrapped_dek = wrap_secret(&self.kek, &dek.key)?;
-        dek.shred();
 
         let mut vault = RetentionVault::new(&vault_id, controller);
         vault.seal(
@@ -138,8 +492,10 @@ impl ErasureStore {
             SealVaultParams {
                 ct_commitment,
                 subject_ref,
-                lawful_basis,
-                obligation_basis,
+                lawful_basis: policy.lawful_basis,
+                obligation_basis: policy.obligation_basis,
+                require_dual_control: policy.require_dual_control,
+                require_dsar_ticket: policy.require_dsar_ticket,
                 now,
                 expires_at,
             },
@@ -149,7 +505,7 @@ impl ErasureStore {
             vault_id: vault_id.clone(),
             ct_commitment,
             subject_ref,
-            lawful_basis,
+            lawful_basis: policy.lawful_basis,
             sealed_at: now,
             expires_at,
         })?;
@@ -162,6 +518,163 @@ impl ErasureStore {
         self.ledger
             .issue_signed_certificate(pos.leaf_index, &sk)
             .ok_or(StoreError::CertificateIssueFailed)
+    }
+
+    /// Clone ciphertext payload + wrapped DEK for async external KMS unwrapping.
+    pub fn get_payload_and_wrapped_dek(
+        &self,
+        vault_id: &str,
+    ) -> Result<(SealedPayload, WrappedSecret), StoreError> {
+        let payload = self
+            .payloads
+            .get(vault_id)
+            .ok_or_else(|| StoreError::VaultNotFound(vault_id.to_string()))?
+            .clone();
+        let wrapped_dek = self
+            .wrapped_deks
+            .get(vault_id)
+            .ok_or(CryptoShredError::KeyShredded)?
+            .clone();
+        Ok((payload, wrapped_dek))
+    }
+
+    /// Encrypt plaintext with a fresh DEK, wrap DEK under KEK, seal vault, and log to MMR.
+    pub fn seal_record(
+        &mut self,
+        vault_id: impl Into<String>,
+        subject_ref: [u8; 32],
+        policy: SealPolicy,
+        plaintext: &[u8],
+        window: (u64, u64),
+    ) -> Result<DispositionCertificate, StoreError> {
+        let (payload, dek) = encrypt_with_new_dek(plaintext)?;
+        let wrapped_dek = wrap_secret(&self.kek, &dek.key)?;
+        dek.shred();
+        self.seal_record_with_wrapped_dek(vault_id, subject_ref, policy, payload, wrapped_dek, window)
+    }
+
+    /// Attach parent vault IDs for LinEra-style cascading lineage erasure.
+    pub fn set_parent_ids(&mut self, vault_id: &str, parent_ids: Vec<String>) -> Result<(), StoreError> {
+        let vault = self
+            .vaults
+            .get_mut(vault_id)
+            .ok_or_else(|| StoreError::VaultNotFound(vault_id.to_string()))?;
+        vault.parent_ids = parent_ids;
+        Ok(())
+    }
+
+    /// Explicitly reconcile the ephemeral keystore against the immutable audit ledger,
+    /// scrubbing and returning any vault IDs whose DEKs survived a stale backup restore.
+    pub fn reconcile_tombstones(&mut self) -> Vec<String> {
+        let mut scrubbed = Vec::new();
+        for vid in self.ledger.shredded_vault_ids() {
+            // The data file can lag the ledger after a crash or a restored backup.
+            if let Some(vault) = self.vaults.get_mut(&vid).filter(|v| !v.evaporated) {
+                vault.expiry_forced = true;
+                vault.pending_shred = None;
+            }
+            if let Some(stale) = self.wrapped_deks.remove(&vid) {
+                zeroize_wrapped(stale);
+                scrubbed.push(vid.clone());
+                if !self.resurrections_blocked.contains(&vid) {
+                    self.resurrections_blocked.push(vid);
+                }
+            }
+        }
+        scrubbed
+    }
+
+    /// Cascade crypto-shredding to all descendant vaults referencing `root_vault_id`
+    /// in `parent_ids` (BFS across lineage graph).
+    pub fn cascade_shred_descendants(
+        &mut self,
+        root_vault_id: &str,
+        dsar_ticket_id: Option<String>,
+        requested_by: Option<[u8; 32]>,
+        approved_by: Option<[u8; 32]>,
+        now: u64,
+    ) -> Result<Vec<DispositionCertificate>, StoreError> {
+        let mut queue = vec![root_vault_id.to_string()];
+        let mut visited = std::collections::BTreeSet::new();
+        visited.insert(root_vault_id.to_string());
+        let mut certs = Vec::new();
+
+        while let Some(parent) = queue.pop() {
+            let children: Vec<String> = self
+                .vaults
+                .iter()
+                .filter(|(vid, v)| {
+                    !visited.contains(*vid) && v.parent_ids.iter().any(|p| p == &parent)
+                })
+                .map(|(vid, _)| vid.clone())
+                .collect();
+
+            for child_id in children {
+                visited.insert(child_id.clone());
+                queue.push(child_id.clone());
+                // Already shredded, but its own descendants may not be.
+                if !self.wrapped_deks.contains_key(&child_id) {
+                    continue;
+                }
+                let (ct_commitment, subject_ref, obligation_basis) = {
+                    let v = self
+                        .vaults
+                        .get_mut(&child_id)
+                        .ok_or_else(|| StoreError::VaultNotFound(child_id.clone()))?;
+                    v.expiry_forced = true;
+                    (
+                        v.ct_commitment.ok_or(VaultError::NotSealed)?,
+                        v.subject_ref.ok_or(VaultError::NotSealed)?,
+                        v.obligation_basis,
+                    )
+                };
+                let trigger = ShredTrigger {
+                    vault_id: child_id.clone(),
+                    ct_commitment,
+                    subject_ref,
+                    obligation_basis,
+                    dsar_ticket_id: dsar_ticket_id.clone(),
+                    requested_by,
+                    approved_by,
+                    reason: crate::vault::ShredReason::ConsentWithdrawn,
+                    triggered_at: now,
+                };
+                let cert = self.record_shred_and_issue_cert("lineage-shred", &child_id, trigger, now)?;
+                certs.push(cert);
+            }
+        }
+        Ok(certs)
+    }
+
+    /// Cascade from a vault that was just shredded, reusing the ticket and operators
+    /// recorded in its certificate.
+    pub fn cascade_from_certificate(
+        &mut self,
+        root_vault_id: &str,
+        cert: &DispositionCertificate,
+        now: u64,
+    ) -> Result<Vec<DispositionCertificate>, StoreError> {
+        let (ticket, requested_by, approved_by) = match &cert.event {
+            DispositionEvent::ErasureAttested {
+                dsar_ticket_id,
+                requested_by,
+                approved_by,
+                ..
+            } => (dsar_ticket_id.clone(), *requested_by, *approved_by),
+            _ => (None, None, None),
+        };
+        self.cascade_shred_descendants(root_vault_id, ticket, requested_by, approved_by, now)
+    }
+
+    /// Refuse access to a record whose retention period has ended, even if the
+    /// deadline sweep has not shredded it yet.
+    pub fn ensure_within_retention(&self, vault_id: &str, now: u64) -> Result<(), StoreError> {
+        match self.vaults.get(vault_id).and_then(|v| v.expires_at) {
+            Some(expires_at) if now >= expires_at => {
+                Err(StoreError::RetentionExpired(vault_id.to_string()))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Decrypt a sealed record if its wrapped DEK has not been shredded.
@@ -184,36 +697,73 @@ impl ErasureStore {
         Ok(decrypt_with_dek(payload, &dek)?)
     }
 
-    /// Withdraw consent (subject or controller), remove wrapped DEK, and emit signed cert.
-    pub fn withdraw_and_shred(
+    /// Execute automated post-shred negative test proving the ciphertext is intact
+    /// yet permanently unrecoverable without the destroyed DEK.
+    fn run_post_shred_verification(&self, vault_id: &str, now: u64) -> PostShredVerification {
+        let keystore_entry_absent = !self.wrapped_deks.contains_key(vault_id);
+        let (ciphertext_intact, random_dek_rejected) = match self.payloads.get(vault_id) {
+            Some(payload) => {
+                let intact =
+                    commit_ciphertext(&payload.nonce, &payload.ciphertext) == payload.ct_commitment;
+                let random_dek = DataEncryptionKey::generate();
+                let rejected = decrypt_with_dek(payload, &random_dek).is_err();
+                (intact, rejected)
+            }
+            None => (false, false),
+        };
+        let (decrypt_returned_key_shredded, probe_error) = match self.decrypt_record(vault_id) {
+            Err(StoreError::Crypto(CryptoShredError::KeyShredded)) => {
+                (true, CryptoShredError::KeyShredded.to_string())
+            }
+            Err(e) => (false, e.to_string()),
+            Ok(_) => (false, "UNEXPECTED: decrypt succeeded after shred".into()),
+        };
+
+        PostShredVerification {
+            verified_at: now,
+            ciphertext_intact,
+            keystore_entry_absent,
+            decrypt_returned_key_shredded,
+            random_dek_rejected,
+            probe_error,
+        }
+    }
+
+    fn record_shred_and_issue_cert(
         &mut self,
+        attestation_prefix: &str,
         vault_id: &str,
-        caller: [u8; 32],
+        trigger: ShredTrigger,
         now: u64,
     ) -> Result<DispositionCertificate, StoreError> {
-        let vault = self
-            .vaults
-            .get_mut(vault_id)
-            .ok_or_else(|| StoreError::VaultNotFound(vault_id.to_string()))?;
-        let trigger = vault.withdraw_consent(caller, now)?;
+        if let Some(removed) = self.wrapped_deks.remove(vault_id) {
+            zeroize_wrapped(removed);
+        }
 
-        self.wrapped_deks.remove(vault_id);
+        let verification = self.run_post_shred_verification(vault_id, now);
 
         self.ledger.record(DispositionEvent::ShredTriggered {
-            vault_id: trigger.vault_id.clone(),
+            vault_id: trigger.vault_id,
             ct_commitment: trigger.ct_commitment,
             subject_ref: trigger.subject_ref,
+            dsar_ticket_id: trigger.dsar_ticket_id.clone(),
+            requested_by: trigger.requested_by,
+            approved_by: trigger.approved_by,
             reason: trigger.reason,
             triggered_at: now,
         })?;
 
         let pos = self.ledger.record(DispositionEvent::ErasureAttested {
-            attestation_id: format!("shred-{vault_id}"),
+            attestation_id: format!("{attestation_prefix}-{vault_id}"),
             data_commitment: trigger.ct_commitment,
             subject_ref: trigger.subject_ref,
             obligation_basis: trigger.obligation_basis,
             method: SanitizationMethod::CryptoShred,
-            verification_code: 1,
+            dsar_ticket_id: trigger.dsar_ticket_id,
+            requested_by: trigger.requested_by,
+            approved_by: trigger.approved_by,
+            verification_code: if verification.passed() { 1 } else { 0 },
+            post_shred_verification: Some(verification),
             attested_at: now,
         })?;
 
@@ -223,40 +773,93 @@ impl ErasureStore {
             .ok_or(StoreError::CertificateIssueFailed)
     }
 
+    /// Single-step consent withdrawal (when dual-control is disabled).
+    pub fn withdraw_and_shred(
+        &mut self,
+        vault_id: &str,
+        caller: [u8; 32],
+        dsar_ticket_id: Option<String>,
+        now: u64,
+    ) -> Result<DispositionCertificate, StoreError> {
+        let vault = self
+            .vaults
+            .get_mut(vault_id)
+            .ok_or_else(|| StoreError::VaultNotFound(vault_id.to_string()))?;
+        let trigger = vault.withdraw_consent(caller, dsar_ticket_id, now)?;
+        self.record_shred_and_issue_cert("shred", vault_id, trigger, now)
+    }
+
+    /// Dual-control step 1: submit a shred request tied to a DSAR ticket ID.
+    pub fn request_shred(
+        &mut self,
+        vault_id: &str,
+        requester: [u8; 32],
+        dsar_ticket_id: Option<String>,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let vault = self
+            .vaults
+            .get_mut(vault_id)
+            .ok_or_else(|| StoreError::VaultNotFound(vault_id.to_string()))?;
+        vault.request_shred(requester, dsar_ticket_id, now)?;
+        Ok(())
+    }
+
+    /// Dual-control cancel: clear a pending shred request without destroying the DEK.
+    pub fn cancel_shred(&mut self, vault_id: &str) -> Result<crate::vault::PendingShredRequest, StoreError> {
+        let vault = self
+            .vaults
+            .get_mut(vault_id)
+            .ok_or_else(|| StoreError::VaultNotFound(vault_id.to_string()))?;
+        Ok(vault.cancel_shred()?)
+    }
+
+    /// Dual-control step 2: distinct approver authorizes DEK destruction.
+    pub fn approve_shred(
+        &mut self,
+        vault_id: &str,
+        approver: [u8; 32],
+        now: u64,
+    ) -> Result<DispositionCertificate, StoreError> {
+        let vault = self
+            .vaults
+            .get_mut(vault_id)
+            .ok_or_else(|| StoreError::VaultNotFound(vault_id.to_string()))?;
+        let trigger = vault.approve_shred(approver, now)?;
+        self.record_shred_and_issue_cert("shred", vault_id, trigger, now)
+    }
+
     /// Sweep all vaults and open attestations against `now`.
     pub fn check_deadlines(&mut self, now: u64) -> Result<Vec<DispositionCertificate>, StoreError> {
         let mut issued = Vec::new();
         let sk = self.signing_key()?;
 
-        let vault_ids: Vec<String> = self.vaults.keys().cloned().collect();
+        // Withdrawn vaults were already shredded and attested.
+        let shredded = self.ledger.shredded_vault_ids();
+        let vault_ids: Vec<String> = self
+            .vaults
+            .keys()
+            .filter(|vid| !shredded.contains(*vid))
+            .cloned()
+            .collect();
         for vid in vault_ids {
-            if let Some(trigger) = self.vaults.get_mut(&vid).and_then(|v| v.evaluate_deadline(now)) {
-                self.wrapped_deks.remove(&vid);
-                self.ledger.record(DispositionEvent::ShredTriggered {
-                    vault_id: trigger.vault_id,
-                    ct_commitment: trigger.ct_commitment,
-                    subject_ref: trigger.subject_ref,
-                    reason: trigger.reason,
-                    triggered_at: now,
-                })?;
-                let pos = self.ledger.record(DispositionEvent::ErasureAttested {
-                    attestation_id: format!("deadline-{vid}"),
-                    data_commitment: trigger.ct_commitment,
-                    subject_ref: trigger.subject_ref,
-                    obligation_basis: trigger.obligation_basis,
-                    method: SanitizationMethod::CryptoShred,
-                    verification_code: 1,
-                    attested_at: now,
-                })?;
-                if let Some(cert) = self.ledger.issue_signed_certificate(pos.leaf_index, &sk) {
-                    issued.push(cert);
-                }
+            if let Some(trigger) = self
+                .vaults
+                .get_mut(&vid)
+                .and_then(|v| v.evaluate_deadline(now))
+            {
+                let cert = self.record_shred_and_issue_cert("deadline", &vid, trigger, now)?;
+                issued.push(cert);
             }
         }
 
         let att_ids: Vec<String> = self.attestations.keys().cloned().collect();
         for aid in att_ids {
-            if let Some(neg) = self.attestations.get_mut(&aid).and_then(|a| a.check_deadline(now)) {
+            if let Some(neg) = self
+                .attestations
+                .get_mut(&aid)
+                .and_then(|a| a.check_deadline(now))
+            {
                 let pos = self
                     .ledger
                     .record(DispositionEvent::ObligationMissed(NegativeProof { ..neg }))?;

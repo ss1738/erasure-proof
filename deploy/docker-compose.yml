@@ -1,0 +1,51 @@
+services:
+  erasure-proof:
+    build: ..
+    image: erasure-proof:0.4.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    # Prevent decrypted DEKs / heap pages from leaking to core dumps.
+    ulimits:
+      core: 0
+    environment:
+      ERASURE_KEK: "${ERASURE_KEK:?Set a strong >=12-char master KEK}"
+      ERASURE_APPROVER_TOKENS: "${ERASURE_APPROVER_TOKENS:?e.g. alice:tok1,bob:tok2}"
+      ERASURE_REQUIRE_DSAR_TICKET: "true"
+      # Batch-anchor BLAKE3 MMR root (zero-PII!) to an RFC 3161 TSA or EU eIDAS QTSP
+      # (e.g. SK ID Solutions ~€36/mo for hourly Qualified Timestamps).
+      ERASURE_TSA_URL: "${ERASURE_TSA_URL:-https://freetsa.org/tsr}"
+      ERASURE_WEBHOOK_URL: "${ERASURE_WEBHOOK_URL:-}"
+      ERASURE_WEBHOOK_SECRET: "${ERASURE_WEBHOOK_SECRET:-}"
+    command:
+      - "--sqlite-dir"
+      - "/mnt/ep-sqlite"
+      - "serve"
+      - "--bind"
+      - "0.0.0.0:8080"
+      - "--auto-anchor"
+    volumes:
+      # Tier 1: App/Backup ciphertext store — SAFE in 7-year WORM backups.
+      - data_vol:/mnt/ep-sqlite/data
+      # Tier 2: Ephemeral Keystore (mode 0600) — EXCLUDE FROM ALL SNAPSHOTS & WORM BACKUPS.
+      # In Kubernetes, annotate the PVC with:
+      #   velero.io/exclude-from-backup: "true"
+      #   backup.kubernetes.io/exclude: "true"
+      - keystore_vol:/mnt/ep-sqlite/keystore
+      # Tier 3: Immutable Audit Ledger (WORM triggers) — ARCHIVE FOREVER.
+      - ledger_vol:/mnt/ep-sqlite/ledger
+
+volumes:
+  data_vol:
+    labels:
+      erasure-proof.tier: "app-backup-ciphertexts"
+      erasure-proof.backup-policy: "SAFE_FOR_WORM_7Y"
+  keystore_vol:
+    labels:
+      erasure-proof.tier: "ephemeral-keystore"
+      erasure-proof.backup-policy: "DO_NOT_BACKUP_TO_WORM"
+      velero.io/exclude-from-backup: "true"
+  ledger_vol:
+    labels:
+      erasure-proof.tier: "immutable-audit-ledger"
+      erasure-proof.backup-policy: "WORM_ARCHIVE_FOREVER"

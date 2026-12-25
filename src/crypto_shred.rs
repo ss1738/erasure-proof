@@ -38,6 +38,12 @@ pub struct SealedPayload {
 pub struct WrappedSecret {
     pub ciphertext: Vec<u8>,
     pub nonce: [u8; 12],
+    /// Optional KEK provider label (e.g. "local-hyok", "vault-transit", "aws-kms").
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Optional external key reference (e.g. KMS key ARN or Vault transit key name).
+    #[serde(default)]
+    pub key_ref: Option<String>,
 }
 
 /// Per-record 256-bit DEK, zeroized on drop.
@@ -75,6 +81,8 @@ pub fn wrap_secret(kek: &[u8; 32], secret: &[u8]) -> Result<WrappedSecret, Crypt
     Ok(WrappedSecret {
         ciphertext,
         nonce: nonce_bytes,
+        provider: Some("local-hyok".into()),
+        key_ref: None,
     })
 }
 

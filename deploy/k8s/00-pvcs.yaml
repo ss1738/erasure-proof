@@ -1,0 +1,46 @@
+# Tier 1: App/Backup ciphertexts & vault metadata — SAFE in 7-year WORM backups.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: erasure-data-pvc
+  labels:
+    erasure-proof.tier: app-backup-ciphertexts
+    erasure-proof.backup-policy: SAFE_FOR_WORM_7Y
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 10Gi
+---
+# Tier 2: Ephemeral Keystore (mode 0600) — EXCLUDE FROM ALL SNAPSHOTS & BACKUPS.
+# Velero and Kubernetes backup operators MUST honor these labels/annotations.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: erasure-keystore-pvc
+  labels:
+    erasure-proof.tier: ephemeral-keystore
+    erasure-proof.backup-policy: DO_NOT_BACKUP_TO_WORM
+    velero.io/exclude-from-backup: "true"
+  annotations:
+    velero.io/exclude-from-backup: "true"
+    backup.kubernetes.io/exclude: "true"
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+# Tier 3: Immutable Audit Ledger (WORM triggers) — ARCHIVE FOREVER.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: erasure-ledger-pvc
+  labels:
+    erasure-proof.tier: immutable-audit-ledger
+    erasure-proof.backup-policy: WORM_ARCHIVE_FOREVER
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi

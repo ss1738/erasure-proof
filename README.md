@@ -75,14 +75,18 @@ Open `http://127.0.0.1:8080/demo` for the interactive walkthrough UI.
 - `POST /vaults/seal`
 - `GET /vaults/{id}/decrypt` (returns `410 Gone` after key shred)
 - `POST /vaults/{id}/withdraw`
-- `POST /deadlines/check`
+- `POST /deadlines/check` (run this on a schedule: the server has no timer, so expired records stop decrypting at once but their DEKs are destroyed by this call)
 - `POST /verify`
 - `GET /certificates/{leaf_index}`
 - `GET /certificates/{leaf_index}/html`
+- `GET /audit/bundle` and `GET /audit/bundle/html` (optional `?dsar_ticket=`)
+- `POST /anchor`, `GET /anchors`
+
+Vault IDs are single-use. Sealing an ID that was used before returns `409`, even after it was shredded.
 
 ## Verification
 
-All 9 integration tests and `cargo clippy --all-targets -- -D warnings` pass (`0` warnings):
+Run the tests and lints:
 
 ```bash
 cargo clippy --all-targets -- -D warnings

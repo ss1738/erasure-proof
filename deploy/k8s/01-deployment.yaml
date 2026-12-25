@@ -1,0 +1,122 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: erasure-proof
+  labels:
+    app: erasure-proof
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: erasure-proof
+  template:
+    metadata:
+      labels:
+        app: erasure-proof
+      annotations:
+        # The PVC label does not opt the volume out of Velero file-system backup; this does.
+        backup.velero.io/backup-volumes-excludes: keystore-vol
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      # Anti-resurrection gate: reconcile keystore.db against WORM ledger.db
+      # before serving traffic so a restored Velero/EBS snapshot can never
+      # resurrect previously shredded DEKs.
+      initContainers:
+        - name: reconcile-tombstones
+          image: erasure-proof:0.4.0
+          args: ["--sqlite-dir", "/mnt/ep-sqlite", "reconcile-tombstones", "--strict"]
+          envFrom:
+            - secretRef:
+                name: erasure-proof-secrets
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data-vol
+              mountPath: /mnt/ep-sqlite/data
+            - name: keystore-vol
+              mountPath: /mnt/ep-sqlite/keystore
+            - name: ledger-vol
+              mountPath: /mnt/ep-sqlite/ledger
+      containers:
+        - name: erasure-proof
+          image: erasure-proof:0.4.0
+          args:
+            - "--sqlite-dir"
+            - "/mnt/ep-sqlite"
+            - "serve"
+            - "--bind"
+            - "0.0.0.0:8080"
+            - "--auto-anchor"
+          env:
+            - name: ERASURE_REQUIRE_DSAR_TICKET
+              value: "true"
+            # Replace with EU eIDAS QTSP (e.g. SK ID Solutions ~EUR 36/mo for hourly TSTs)
+            - name: ERASURE_TSA_URL
+              value: "https://freetsa.org/tsr"
+          envFrom:
+            - secretRef:
+                name: erasure-proof-secrets
+          ports:
+            - containerPort: 8080
+              name: http
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data-vol
+              mountPath: /mnt/ep-sqlite/data
+            - name: keystore-vol
+              mountPath: /mnt/ep-sqlite/keystore
+            - name: ledger-vol
+              mountPath: /mnt/ep-sqlite/ledger
+            # Writable scratch space for `export-bundle` via `kubectl exec`.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: data-vol
+          persistentVolumeClaim:
+            claimName: erasure-data-pvc
+        - name: keystore-vol
+          persistentVolumeClaim:
+            claimName: erasure-keystore-pvc
+        - name: ledger-vol
+          persistentVolumeClaim:
+            claimName: erasure-ledger-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: erasure-proof
+spec:
+  selector:
+    app: erasure-proof
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

@@ -1,0 +1,36 @@
+# Shreds vaults whose retention has ended. The server has no timer of its own,
+# so without this job TTLs block reads but the DEKs are never destroyed.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: erasure-proof-deadlines
+spec:
+  schedule: "*/15 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: deadlines
+              image: curlimages/curl:8.11.1
+              args:
+                - "-sfS"
+                - "-o"
+                - "/dev/null"
+                - "-X"
+                - "POST"
+                - "-H"
+                - "Authorization: Bearer $(ERASURE_OPERATOR_TOKEN)"
+                - "-H"
+                - "Content-Type: application/json"
+                - "-d"
+                - "{}"
+                - "http://erasure-proof:8080/deadlines/check"
+              env:
+                - name: ERASURE_OPERATOR_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: erasure-proof-secrets
+                      key: anchor-operator-token

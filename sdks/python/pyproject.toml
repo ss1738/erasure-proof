@@ -1,0 +1,5 @@
+[project]
+name = "erasure-proof-sdk"
+version = "0.2.0"
+description = "Thin zero-dependency Python SDK and S3/Postgres/Vector-DB envelope helpers for erasure-proof."
+requires-python = ">=3.9"

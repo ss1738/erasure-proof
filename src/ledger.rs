@@ -2,14 +2,49 @@
 //!
 //! Records every retention seal, shred trigger, erasure attestation, and
 //! negative-proof SLA miss into an append-only MMR and issues verifiable
-//! NIST SP 800-88 / GDPR Art. 17 disposition certificates.
+//! NIST SP 800-88 Rev. 2 / GDPR Art. 17 disposition certificates.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
-use crate::attestation::{NegativeProof, ObligationBasis, SanitizationMethod};
+use crate::attestation::{
+    NegativeProof, ObligationBasis, PostShredVerification, SanitizationMethod,
+};
 use crate::mmr::{hash_leaf, MMRPosition, MMRProof, MerkleMountainRange};
 use crate::vault::{LawfulBasis, ShredReason};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TimestampProvider {
+    Rfc3161Tsa,
+    SigstoreRekor,
+    LocalClockUnverified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimestampAnchor {
+    pub provider: TimestampProvider,
+    pub endpoint: String,
+    pub anchored_root: [u8; 32],
+    pub anchored_leaf_count: u64,
+    /// SHA-256 digest of `anchored_root` committed inside an RFC 3161 `TimeStampReq`.
+    #[serde(default)]
+    pub message_imprint_sha256: Option<[u8; 32]>,
+    /// Raw DER-encoded RFC 3161 `TimeStampResp` hex (verifiable via `openssl ts -verify`).
+    #[serde(default)]
+    pub token_der_hex: Option<String>,
+    /// Sigstore Rekor transparency log index, if anchored to Rekor.
+    #[serde(default)]
+    pub rekor_log_index: Option<u64>,
+    /// Sigstore Rekor entry UUID, if anchored to Rekor.
+    #[serde(default)]
+    pub rekor_uuid: Option<String>,
+    /// Third-party attested timestamp parsed from the TSA response, if available.
+    #[serde(default)]
+    pub gen_time_unix: Option<u64>,
+    pub anchored_at_local: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DispositionEvent {
@@ -25,6 +60,12 @@ pub enum DispositionEvent {
         vault_id: String,
         ct_commitment: [u8; 32],
         subject_ref: [u8; 32],
+        #[serde(default)]
+        dsar_ticket_id: Option<String>,
+        #[serde(default)]
+        requested_by: Option<[u8; 32]>,
+        #[serde(default)]
+        approved_by: Option<[u8; 32]>,
         reason: ShredReason,
         triggered_at: u64,
     },
@@ -34,14 +75,107 @@ pub enum DispositionEvent {
         subject_ref: [u8; 32],
         obligation_basis: ObligationBasis,
         method: SanitizationMethod,
+        #[serde(default)]
+        dsar_ticket_id: Option<String>,
+        #[serde(default)]
+        requested_by: Option<[u8; 32]>,
+        #[serde(default)]
+        approved_by: Option<[u8; 32]>,
         verification_code: u64,
+        #[serde(default)]
+        post_shred_verification: Option<PostShredVerification>,
         attested_at: u64,
     },
     ObligationMissed(NegativeProof),
 }
 
+/// v0.1 event encoding, which lacked the DSAR, operator and verification fields.
+#[derive(Serialize)]
+enum V01Event<'a> {
+    ShredTriggered {
+        vault_id: &'a str,
+        ct_commitment: &'a [u8; 32],
+        subject_ref: &'a [u8; 32],
+        reason: ShredReason,
+        triggered_at: u64,
+    },
+    ErasureAttested {
+        attestation_id: &'a str,
+        data_commitment: &'a [u8; 32],
+        subject_ref: &'a [u8; 32],
+        obligation_basis: ObligationBasis,
+        method: SanitizationMethod,
+        verification_code: u64,
+        attested_at: u64,
+    },
+}
+
+impl DispositionEvent {
+    /// True if `leaf_hash` commits to this event in the current or the v0.1 encoding.
+    fn matches_leaf_hash(&self, leaf_hash: &[u8; 32]) -> bool {
+        let matches = |bytes: Result<Vec<u8>, serde_json::Error>| {
+            bytes.is_ok_and(|b| hash_leaf(&b) == *leaf_hash)
+        };
+        matches(serde_json::to_vec(self))
+            || self
+                .as_v01()
+                .is_some_and(|event| matches(serde_json::to_vec(&event)))
+    }
+
+    /// The v0.1 form, or `None` if the event uses a field v0.1 could not commit to.
+    fn as_v01(&self) -> Option<V01Event<'_>> {
+        match self {
+            Self::ShredTriggered {
+                vault_id,
+                ct_commitment,
+                subject_ref,
+                dsar_ticket_id: None,
+                requested_by: None,
+                approved_by: None,
+                reason,
+                triggered_at,
+            } => Some(V01Event::ShredTriggered {
+                vault_id,
+                ct_commitment,
+                subject_ref,
+                reason: *reason,
+                triggered_at: *triggered_at,
+            }),
+            Self::ErasureAttested {
+                attestation_id,
+                data_commitment,
+                subject_ref,
+                obligation_basis,
+                method,
+                dsar_ticket_id: None,
+                requested_by: None,
+                approved_by: None,
+                verification_code,
+                post_shred_verification: None,
+                attested_at,
+            } => Some(V01Event::ErasureAttested {
+                attestation_id,
+                data_commitment,
+                subject_ref,
+                obligation_basis: *obligation_basis,
+                method: *method,
+                verification_code: *verification_code,
+                attested_at: *attested_at,
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn default_tool_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispositionCertificate {
+    /// Tool/engine version required by NIST SP 800-88 Rev. 2 Final §4.6.
+    #[serde(default = "default_tool_version")]
+    pub tool_version: String,
     pub event: DispositionEvent,
     pub leaf_hash: [u8; 32],
     pub position: MMRPosition,
@@ -51,6 +185,9 @@ pub struct DispositionCertificate {
     pub controller_pubkey: Option<[u8; 32]>,
     /// Ed25519 signature over `(leaf_hash || mmr_root)`.
     pub signature: Option<Vec<u8>>,
+    /// External verifiable timestamp anchor covering this leaf's MMR root, if available.
+    #[serde(default)]
+    pub timestamp_anchor: Option<TimestampAnchor>,
 }
 
 impl DispositionCertificate {
@@ -66,10 +203,7 @@ impl DispositionCertificate {
     /// 2. Verifies BLAKE3 MMR inclusion proof against `expected_root`
     /// 3. If signed, verifies the Ed25519 signature over `(leaf_hash || mmr_root)`
     pub fn verify(&self, expected_root: &[u8; 32]) -> bool {
-        let Ok(payload) = serde_json::to_vec(&self.event) else {
-            return false;
-        };
-        if hash_leaf(&payload) != self.leaf_hash {
+        if !self.event.matches_leaf_hash(&self.leaf_hash) {
             return false;
         }
         if !MerkleMountainRange::verify(&self.proof, &self.leaf_hash, expected_root) {
@@ -96,6 +230,13 @@ impl DispositionCertificate {
 pub struct DispositionLedger {
     mmr: MerkleMountainRange,
     events: Vec<(DispositionEvent, [u8; 32])>,
+    /// Public key persisted in the WORM ledger so audit verification works even
+    /// after the ephemeral keystore is wiped.
+    #[serde(default)]
+    pub controller_pubkey: Option<[u8; 32]>,
+    /// Append-only list of external timestamp anchors (RFC 3161 / Sigstore Rekor).
+    #[serde(default)]
+    pub timestamp_anchors: Vec<TimestampAnchor>,
 }
 
 impl DispositionLedger {
@@ -115,6 +256,86 @@ impl DispositionLedger {
         self.events.is_empty()
     }
 
+    pub fn events(&self) -> &[(DispositionEvent, [u8; 32])] {
+        &self.events
+    }
+
+    pub fn record_anchor(&mut self, anchor: TimestampAnchor) {
+        self.timestamp_anchors.push(anchor);
+    }
+
+    /// Return the earliest external anchor that covers `leaf_index` (if any).
+    pub fn anchor_for_leaf(&self, leaf_index: u64) -> Option<TimestampAnchor> {
+        self.timestamp_anchors
+            .iter()
+            .find(|a| a.anchored_leaf_count > leaf_index)
+            .cloned()
+    }
+
+    /// Derive the authoritative set of vault IDs that have already been shredded.
+    /// Used on load to block backup-restore DEK resurrection.
+    pub fn shredded_vault_ids(&self) -> BTreeSet<String> {
+        let mut ids = BTreeSet::new();
+        for (event, _) in &self.events {
+            if let DispositionEvent::ShredTriggered { vault_id, .. } = event {
+                ids.insert(vault_id.clone());
+            }
+        }
+        ids
+    }
+
+    /// True if `vault_id` was ever sealed. IDs are single-use because a shred
+    /// tombstone applies to the ID, not to one particular DEK.
+    pub fn contains_vault(&self, id: &str) -> bool {
+        self.events.iter().any(
+            |(event, _)| matches!(event, DispositionEvent::VaultSealed { vault_id, .. } if vault_id == id),
+        )
+    }
+
+    /// MMR root after each of the given leaf counts (counts beyond the ledger are omitted).
+    pub fn roots_at(&self, leaf_counts: &BTreeSet<u64>) -> BTreeMap<u64, [u8; 32]> {
+        let mut mmr = MerkleMountainRange::new();
+        let mut roots = BTreeMap::new();
+        for (_, leaf_hash) in &self.events {
+            mmr.append(*leaf_hash);
+            if leaf_counts.contains(&mmr.size()) {
+                roots.insert(mmr.size(), mmr.root());
+            }
+        }
+        roots
+    }
+
+    /// Check every event against its leaf hash and the leaf hashes against the MMR.
+    /// This catches edits to stored rows. A full, consistent rewrite of the ledger
+    /// is only detectable against a root held elsewhere.
+    pub fn verify_integrity(&self) -> bool {
+        let mut mmr = MerkleMountainRange::new();
+        for (event, leaf_hash) in &self.events {
+            if !event.matches_leaf_hash(leaf_hash) {
+                return false;
+            }
+            mmr.append(*leaf_hash);
+        }
+        mmr == self.mmr
+    }
+
+    /// True if `self` contains everything in `earlier`, in the same order.
+    pub fn extends(&self, earlier: &Self) -> bool {
+        self.events.starts_with(&earlier.events)
+            && self.timestamp_anchors.starts_with(&earlier.timestamp_anchors)
+    }
+
+    /// Append an event read back from storage, keeping its original leaf hash.
+    /// Returns `false` without appending if the hash does not match the event.
+    pub(crate) fn restore(&mut self, event: DispositionEvent, leaf_hash: [u8; 32]) -> bool {
+        if !event.matches_leaf_hash(&leaf_hash) {
+            return false;
+        }
+        self.mmr.append(leaf_hash);
+        self.events.push((event, leaf_hash));
+        true
+    }
+
     pub fn record(&mut self, event: DispositionEvent) -> Result<MMRPosition, serde_json::Error> {
         let payload = serde_json::to_vec(&event)?;
         let leaf_hash = hash_leaf(&payload);
@@ -127,6 +348,7 @@ impl DispositionLedger {
         let (event, leaf_hash) = self.events.get(leaf_index as usize)?.clone();
         let proof = self.mmr.prove(leaf_index)?;
         Some(DispositionCertificate {
+            tool_version: default_tool_version(),
             event,
             leaf_hash,
             position: MMRPosition {
@@ -135,8 +357,9 @@ impl DispositionLedger {
             },
             mmr_root: self.mmr.root(),
             proof,
-            controller_pubkey: None,
+            controller_pubkey: self.controller_pubkey,
             signature: None,
+            timestamp_anchor: self.anchor_for_leaf(leaf_index),
         })
     }
 
