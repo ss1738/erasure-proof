@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use erasure_proof::{router, AppState, DispositionCertificate, ErasureStore, LawfulBasis};
+use erasure_proof::{
+    router, AppState, DispositionCertificate, ErasureStore, LawfulBasis, ObligationBasis,
+};
 
 #[derive(Parser)]
 #[command(
@@ -38,6 +40,37 @@ impl From<BasisArg> for LawfulBasis {
     }
 }
 
+#[derive(Clone, ValueEnum)]
+enum ObligationArg {
+    Gdpr,
+    Ccpa,
+    Nist,
+    Dpdp,
+    Lgpd,
+    Hipaa,
+    Pipeda,
+    Pdpa,
+    Appi,
+    Iso27001,
+}
+
+impl From<ObligationArg> for ObligationBasis {
+    fn from(o: ObligationArg) -> Self {
+        match o {
+            ObligationArg::Gdpr => ObligationBasis::GdprArt17,
+            ObligationArg::Ccpa => ObligationBasis::CcpaAb1008,
+            ObligationArg::Nist => ObligationBasis::NistProgram,
+            ObligationArg::Dpdp => ObligationBasis::DpdpAct,
+            ObligationArg::Lgpd => ObligationBasis::LgpdArt16,
+            ObligationArg::Hipaa => ObligationBasis::Hipaa,
+            ObligationArg::Pipeda => ObligationBasis::PipedaCanada,
+            ObligationArg::Pdpa => ObligationBasis::PdpaSingapore,
+            ObligationArg::Appi => ObligationBasis::AppiJapan,
+            ObligationArg::Iso27001 => ObligationBasis::Iso27001,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Initialize a new controller keystore + MMR ledger
@@ -50,6 +83,9 @@ enum Commands {
         subject: String,
         #[arg(long, value_enum, default_value_t = BasisArg::Consent)]
         basis: BasisArg,
+        /// Global privacy / disposition framework
+        #[arg(long, value_enum, default_value_t = ObligationArg::Iso27001)]
+        obligation: ObligationArg,
         /// Retention TTL in seconds
         #[arg(long)]
         ttl: u64,
@@ -125,6 +161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             id,
             subject,
             basis,
+            obligation,
             ttl,
             data,
             cert_out,
@@ -135,9 +172,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &id,
                 subject_hash(&subject),
                 basis.into(),
+                obligation.into(),
                 data.as_bytes(),
-                now,
-                now + ttl,
+                (now, now + ttl),
             )?;
             store.save(&cli.state)?;
             if let Some(out) = cert_out {

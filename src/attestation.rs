@@ -6,12 +6,38 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(u64)]
 pub enum ObligationBasis {
     GdprArt17 = 1,
     CcpaAb1008 = 2,
     NistProgram = 3,
+    DpdpAct = 4,
+    LgpdArt16 = 5,
+    Hipaa = 6,
+    PipedaCanada = 7,
+    PdpaSingapore = 8,
+    AppiJapan = 9,
+    #[default]
+    Iso27001 = 10,
+}
+
+impl ObligationBasis {
+    /// Human-readable framework & jurisdiction label for disposition certificates.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GdprArt17 => "EU / UK — GDPR Article 17",
+            Self::CcpaAb1008 => "US (California) — CCPA/CPRA & AB 1008",
+            Self::NistProgram => "US / Global — NIST SP 800-88 Rev. 1",
+            Self::DpdpAct => "India — DPDP Act 2023 §12",
+            Self::LgpdArt16 => "Brazil — LGPD Art. 16 / Art. 18",
+            Self::Hipaa => "US — HIPAA 45 CFR §164.530 / §164.310(d)(2)",
+            Self::PipedaCanada => "Canada — PIPEDA Principle 4.5",
+            Self::PdpaSingapore => "Singapore — PDPA §25",
+            Self::AppiJapan => "Japan — APPI Art. 22 / Art. 35",
+            Self::Iso27001 => "Global — ISO/IEC 27001 A.8.10 / ISO 27701",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

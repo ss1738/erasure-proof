@@ -24,4 +24,7 @@ pub use crypto_shred::{
 pub use ledger::{DispositionCertificate, DispositionEvent, DispositionLedger};
 pub use mmr::{MMRPosition, MMRProof, MerkleMountainRange};
 pub use store::{ErasureStore, StoreError};
-pub use vault::{LawfulBasis, RetentionVault, ShredReason, ShredTrigger, VaultError, VaultStatus};
+pub use vault::{
+    LawfulBasis, RetentionVault, SealVaultParams, ShredReason, ShredTrigger, VaultError,
+    VaultStatus,
+};

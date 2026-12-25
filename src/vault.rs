@@ -7,6 +7,8 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::attestation::ObligationBasis;
+
 /// GDPR Article 6 lawful basis for processing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u64)]
@@ -38,8 +40,21 @@ pub struct ShredTrigger {
     pub vault_id: String,
     pub ct_commitment: [u8; 32],
     pub subject_ref: [u8; 32],
+    #[serde(default)]
+    pub obligation_basis: ObligationBasis,
     pub reason: ShredReason,
     pub triggered_at: u64,
+}
+
+/// Parameters for sealing a retention vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealVaultParams {
+    pub ct_commitment: [u8; 32],
+    pub subject_ref: [u8; 32],
+    pub lawful_basis: LawfulBasis,
+    pub obligation_basis: ObligationBasis,
+    pub now: u64,
+    pub expires_at: u64,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -68,6 +83,8 @@ pub struct RetentionVault {
     pub ct_commitment: Option<[u8; 32]>,
     pub subject_ref: Option<[u8; 32]>,
     pub lawful_basis: Option<LawfulBasis>,
+    #[serde(default)]
+    pub obligation_basis: ObligationBasis,
     pub sealed_at: Option<u64>,
     pub expires_at: Option<u64>,
     pub expiry_forced: bool,
@@ -82,6 +99,7 @@ impl RetentionVault {
             ct_commitment: None,
             subject_ref: None,
             lawful_basis: None,
+            obligation_basis: ObligationBasis::default(),
             sealed_at: None,
             expires_at: None,
             expiry_forced: false,
@@ -103,29 +121,22 @@ impl RetentionVault {
     }
 
     /// One-shot controller-only seal binding ciphertext commitment and retention deadline.
-    pub fn seal(
-        &mut self,
-        caller: [u8; 32],
-        ct_commitment: [u8; 32],
-        subject_ref: [u8; 32],
-        lawful_basis: LawfulBasis,
-        now: u64,
-        expires_at: u64,
-    ) -> Result<(), VaultError> {
+    pub fn seal(&mut self, caller: [u8; 32], params: SealVaultParams) -> Result<(), VaultError> {
         if caller != self.controller {
             return Err(VaultError::UnauthorizedController);
         }
         if self.sealed_at.is_some() {
             return Err(VaultError::AlreadySealed);
         }
-        if expires_at <= now {
+        if params.expires_at <= params.now {
             return Err(VaultError::InvalidDeadline);
         }
-        self.ct_commitment = Some(ct_commitment);
-        self.subject_ref = Some(subject_ref);
-        self.lawful_basis = Some(lawful_basis);
-        self.sealed_at = Some(now);
-        self.expires_at = Some(expires_at);
+        self.ct_commitment = Some(params.ct_commitment);
+        self.subject_ref = Some(params.subject_ref);
+        self.lawful_basis = Some(params.lawful_basis);
+        self.obligation_basis = params.obligation_basis;
+        self.sealed_at = Some(params.now);
+        self.expires_at = Some(params.expires_at);
         Ok(())
     }
 
@@ -150,6 +161,7 @@ impl RetentionVault {
             vault_id: self.id.clone(),
             ct_commitment: self.ct_commitment.expect("sealed"),
             subject_ref: subject,
+            obligation_basis: self.obligation_basis,
             reason: ShredReason::ConsentWithdrawn,
             triggered_at: now,
         })
@@ -196,6 +208,7 @@ impl RetentionVault {
             vault_id: self.id.clone(),
             ct_commitment: self.ct_commitment?,
             subject_ref: self.subject_ref?,
+            obligation_basis: self.obligation_basis,
             reason,
             triggered_at: now,
         })

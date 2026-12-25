@@ -17,7 +17,7 @@ use crate::crypto_shred::{
     decrypt_with_dek, encrypt_with_new_dek, CryptoShredError, DataEncryptionKey, SealedPayload,
 };
 use crate::ledger::{DispositionCertificate, DispositionEvent, DispositionLedger};
-use crate::vault::{LawfulBasis, RetentionVault, VaultError};
+use crate::vault::{LawfulBasis, RetentionVault, SealVaultParams, VaultError};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -92,17 +92,28 @@ impl ErasureStore {
         vault_id: impl Into<String>,
         subject_ref: [u8; 32],
         lawful_basis: LawfulBasis,
+        obligation_basis: ObligationBasis,
         plaintext: &[u8],
-        now: u64,
-        expires_at: u64,
+        window: (u64, u64),
     ) -> Result<DispositionCertificate, StoreError> {
+        let (now, expires_at) = window;
         let vault_id = vault_id.into();
         let controller = self.controller_id();
         let (payload, dek) = encrypt_with_new_dek(plaintext)?;
         let ct_commitment = payload.ct_commitment;
 
         let mut vault = RetentionVault::new(&vault_id, controller);
-        vault.seal(controller, ct_commitment, subject_ref, lawful_basis, now, expires_at)?;
+        vault.seal(
+            controller,
+            SealVaultParams {
+                ct_commitment,
+                subject_ref,
+                lawful_basis,
+                obligation_basis,
+                now,
+                expires_at,
+            },
+        )?;
 
         let pos = self.ledger.record(DispositionEvent::VaultSealed {
             vault_id: vault_id.clone(),
@@ -166,7 +177,7 @@ impl ErasureStore {
             attestation_id: format!("shred-{vault_id}"),
             data_commitment: trigger.ct_commitment,
             subject_ref: trigger.subject_ref,
-            obligation_basis: ObligationBasis::GdprArt17,
+            obligation_basis: trigger.obligation_basis,
             method: SanitizationMethod::CryptoShred,
             verification_code: 1,
             attested_at: now,
@@ -203,7 +214,7 @@ impl ErasureStore {
                     attestation_id: format!("deadline-{vid}"),
                     data_commitment: trigger.ct_commitment,
                     subject_ref: trigger.subject_ref,
-                    obligation_basis: ObligationBasis::GdprArt17,
+                    obligation_basis: trigger.obligation_basis,
                     method: SanitizationMethod::CryptoShred,
                     verification_code: 1,
                     attested_at: now,

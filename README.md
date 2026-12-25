@@ -1,6 +1,6 @@
 # erasure-proof
 
-Verifiable **GDPR Art. 17** & **NIST SP 800-88** crypto-shredding and disposition attestation engine.
+Verifiable **global** data-erasure & crypto-shredding attestation engine (**ISO/IEC 27001**, **NIST SP 800-88**, **EU/UK GDPR**, **US CCPA/HIPAA**, **India DPDP**, **Brazil LGPD**, **Canada PIPEDA**, **Singapore PDPA**, **Japan APPI**).
 
 Holds **zero personal data** in its audit log — only 32-byte ciphertext commitments, subject hashes, lawful-basis codes, and an append-only **BLAKE3 Merkle Mountain Range (MMR)** with **Ed25519-signed** inclusion certificates.
 
@@ -18,8 +18,8 @@ Holds **zero personal data** in its audit log — only 32-byte ciphertext commit
 # 1. Initialize keystore + MMR ledger
 cargo run -- --state store.json init
 
-# 2. Encrypt & seal a record (1-hour retention TTL)
-cargo run -- --state store.json seal --id v1 --subject alice --ttl 3600 --data "sensitive-record"
+# 2. Encrypt & seal a record (specify any global framework: iso27001, gdpr, ccpa, hipaa, dpdp, lgpd, pipeda, pdpa, appi, nist)
+cargo run -- --state store.json seal --id v1 --subject alice --obligation dpdp --ttl 3600 --data "sensitive-record"
 
 # 3. Decrypt while active
 cargo run -- --state store.json decrypt --id v1

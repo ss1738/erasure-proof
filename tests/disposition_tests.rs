@@ -2,7 +2,8 @@ use erasure_proof::{
     mmr::{hash_leaf, MerkleMountainRange},
     AttestationError, AttestationStatus, DispositionCertificate, DispositionEvent,
     DispositionLedger, ErasureAttestation, LawfulBasis, ObligationBasis, RetentionVault,
-    SanitizationMethod, SealAttestationParams, ShredReason, VaultError, VaultStatus,
+    SanitizationMethod, SealAttestationParams, SealVaultParams, ShredReason, VaultError,
+    VaultStatus,
 };
 
 #[test]
@@ -17,17 +18,47 @@ fn vault_lifecycle_and_consent_withdrawal_invariants() {
 
     // Stranger cannot seal
     assert_eq!(
-        vault.seal(stranger, ct_commit, subject, LawfulBasis::Consent, 10, 100),
+        vault.seal(
+            stranger,
+            SealVaultParams {
+                ct_commitment: ct_commit,
+                subject_ref: subject,
+                lawful_basis: LawfulBasis::Consent,
+                obligation_basis: ObligationBasis::GdprArt17,
+                now: 10,
+                expires_at: 100,
+            }
+        ),
         Err(VaultError::UnauthorizedController)
     );
 
     // Controller seals once
     vault
-        .seal(controller, ct_commit, subject, LawfulBasis::Consent, 10, 100)
+        .seal(
+            controller,
+            SealVaultParams {
+                ct_commitment: ct_commit,
+                subject_ref: subject,
+                lawful_basis: LawfulBasis::Consent,
+                obligation_basis: ObligationBasis::GdprArt17,
+                now: 10,
+                expires_at: 100,
+            },
+        )
         .unwrap();
     assert_eq!(vault.status(), VaultStatus::Sealed);
     assert_eq!(
-        vault.seal(controller, ct_commit, subject, LawfulBasis::Consent, 10, 100),
+        vault.seal(
+            controller,
+            SealVaultParams {
+                ct_commitment: ct_commit,
+                subject_ref: subject,
+                lawful_basis: LawfulBasis::Consent,
+                obligation_basis: ObligationBasis::GdprArt17,
+                now: 10,
+                expires_at: 100,
+            }
+        ),
         Err(VaultError::AlreadySealed)
     );
 
@@ -60,7 +91,17 @@ fn vault_natural_deadline_triggers_shred() {
 
     let mut vault = RetentionVault::new("v-2", controller);
     vault
-        .seal(controller, ct_commit, subject, LawfulBasis::Contract, 10, 100)
+        .seal(
+            controller,
+            SealVaultParams {
+                ct_commitment: ct_commit,
+                subject_ref: subject,
+                lawful_basis: LawfulBasis::Contract,
+                obligation_basis: ObligationBasis::Iso27001,
+                now: 10,
+                expires_at: 100,
+            },
+        )
         .unwrap();
 
     assert!(vault.evaluate_deadline(99).is_none());
@@ -192,7 +233,14 @@ fn envelope_crypto_shred_and_signed_certificate_flow() {
     let secret = b"sensitive-kyc-passport-bytes";
 
     let seal_cert = store
-        .seal_record("v-kyc-42", subject, LawfulBasis::Consent, secret, 100, 500)
+        .seal_record(
+            "v-kyc-42",
+            subject,
+            LawfulBasis::Consent,
+            ObligationBasis::DpdpAct,
+            secret,
+            (100, 500),
+        )
         .unwrap();
     assert!(seal_cert.verify(&store.ledger.root()));
     assert_eq!(store.decrypt_record("v-kyc-42").unwrap(), secret);
@@ -200,6 +248,13 @@ fn envelope_crypto_shred_and_signed_certificate_flow() {
     // Subject withdraws consent -> DEK is shredded, ciphertext unrecoverable
     let shred_cert = store.withdraw_and_shred("v-kyc-42", subject, 200).unwrap();
     assert!(shred_cert.verify(&store.ledger.root()));
+    assert!(matches!(
+        shred_cert.event,
+        DispositionEvent::ErasureAttested {
+            obligation_basis: ObligationBasis::DpdpAct,
+            ..
+        }
+    ));
     assert!(matches!(
         store.decrypt_record("v-kyc-42"),
         Err(StoreError::Crypto(CryptoShredError::KeyShredded))
@@ -220,7 +275,14 @@ fn html_certificate_renders_and_escapes_fields() {
     let mut store = ErasureStore::new_random();
     let subject = *blake3::hash(b"user-html").as_bytes();
     let cert = store
-        .seal_record("v-<script>", subject, LawfulBasis::Consent, b"abc", 10, 20)
+        .seal_record(
+            "v-<script>",
+            subject,
+            LawfulBasis::Consent,
+            ObligationBasis::Iso27001,
+            b"abc",
+            (10, 20),
+        )
         .unwrap();
     let html = render_certificate_html(&cert);
     assert!(html.contains("Retention Vault Sealed"));

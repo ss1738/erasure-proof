@@ -13,6 +13,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::attestation::ObligationBasis;
 use crate::crypto_shred::CryptoShredError;
 use crate::ledger::{DispositionCertificate, DispositionEvent};
 use crate::store::{ErasureStore, StoreError};
@@ -125,6 +126,8 @@ struct SealRequest {
     subject: String,
     #[serde(default = "default_basis")]
     basis: LawfulBasis,
+    #[serde(default)]
+    obligation_basis: ObligationBasis,
     ttl_secs: u64,
     data: String,
 }
@@ -146,9 +149,9 @@ async fn seal_vault(
         &req.id,
         subject_hash(&req.subject),
         req.basis,
+        req.obligation_basis,
         req.data.as_bytes(),
-        now,
-        now + req.ttl_secs,
+        (now, now + req.ttl_secs),
     )?;
     store.save(&state.state_path)?;
     Ok(Json(cert))
@@ -330,16 +333,20 @@ pub fn render_certificate_html(cert: &DispositionCertificate) -> String {
             attested_at,
             ..
         } => (
-            "Certificate of Media Disposition (NIST SP 800-88)",
+            "Certificate of Media Disposition (NIST SP 800-88 / Global)",
             format!(
-                "Attestation `{attestation_id}` verified under {obligation_basis:?} via {method:?} (code={verification_code}) at epoch {attested_at}."
+                "Attestation `{attestation_id}` verified under {} via {method:?} (code={verification_code}) at epoch {attested_at}.",
+                obligation_basis.label()
             ),
         ),
         DispositionEvent::ObligationMissed(neg) => (
             "Negative Proof: Erasure Obligation Lapsed",
             format!(
-                "Attestation `{}` lapsed un-attested past deadline {} (detected {}).",
-                neg.attestation_id, neg.deadline_epoch, neg.detected_at
+                "Attestation `{}` ({}) lapsed un-attested past deadline {} (detected {}).",
+                neg.attestation_id,
+                neg.obligation_basis.label(),
+                neg.deadline_epoch,
+                neg.detected_at
             ),
         ),
     };
