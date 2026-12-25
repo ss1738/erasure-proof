@@ -4,18 +4,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use erasure_proof::{
-    router, AppState, DispositionCertificate, ErasureStore, LawfulBasis, ObligationBasis,
+    derive_kek, router, AppState, DispositionCertificate, ErasureStore, LawfulBasis,
+    ObligationBasis,
 };
 
 #[derive(Parser)]
 #[command(
     name = "erasure-proof",
-    about = "Verifiable GDPR Art. 17 / NIST SP 800-88 crypto-shredding & disposition ledger"
+    about = "Verifiable global data-erasure & NIST SP 800-88 crypto-shredding ledger"
 )]
 struct Cli {
     /// Path to persistent state file
     #[arg(long, default_value = "erasure-store.json")]
     state: PathBuf,
+
+    /// Master KEK passphrase (or set ERASURE_KEK env var)
+    #[arg(long, env = "ERASURE_KEK")]
+    kek: Option<String>,
 
     #[command(subcommand)]
     command: Commands,
@@ -130,18 +135,32 @@ enum Commands {
     Serve {
         #[arg(long, default_value = "127.0.0.1:8080")]
         bind: String,
+        /// Bearer API token (required for non-loopback binds unless --allow-unauthenticated)
+        #[arg(long, env = "ERASURE_API_TOKEN")]
+        api_token: Option<String>,
+        /// Explicitly allow unauthenticated HTTP access (for local dev only)
+        #[arg(long, default_value_t = false)]
+        allow_unauthenticated: bool,
     },
 }
 
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("clock after epoch")
-        .as_secs()
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn subject_hash(subject: &str) -> [u8; 32] {
     *blake3::hash(subject.as_bytes()).as_bytes()
+}
+
+fn require_kek(kek: Option<String>) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+    let secret = kek.ok_or("missing master KEK: pass --kek or set ERASURE_KEK")?;
+    if secret.len() < 12 {
+        return Err("ERASURE_KEK must be at least 12 characters".into());
+    }
+    Ok(derive_kek(&secret))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -149,12 +168,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match cli.command {
         Commands::Init => {
-            let store = ErasureStore::new_random();
+            let kek = require_kek(cli.kek)?;
+            let store = ErasureStore::new_with_kek(kek)?;
             store.save(&cli.state)?;
             println!(
                 "initialized {} | controller={}",
                 cli.state.display(),
-                hex::encode(store.controller_id())
+                hex::encode(store.controller_id()?)
             );
         }
         Commands::Seal {
@@ -166,7 +186,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             data,
             cert_out,
         } => {
-            let mut store = ErasureStore::load(&cli.state)?;
+            let kek = require_kek(cli.kek)?;
+            let mut store = ErasureStore::load(&cli.state, kek)?;
             let now = unix_now();
             let cert = store.seal_record(
                 &id,
@@ -188,14 +209,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Commands::Decrypt { id } => {
-            let store = ErasureStore::load(&cli.state)?;
+            let kek = require_kek(cli.kek)?;
+            let store = ErasureStore::load(&cli.state, kek)?;
             let pt = store.decrypt_record(&id)?;
             println!("{}", String::from_utf8_lossy(&pt));
         }
         Commands::Withdraw { id, by, cert_out } => {
-            let mut store = ErasureStore::load(&cli.state)?;
+            let kek = require_kek(cli.kek)?;
+            let mut store = ErasureStore::load(&cli.state, kek)?;
             let caller = if by == "controller" {
-                store.controller_id()
+                store.controller_id()?
             } else {
                 subject_hash(&by)
             };
@@ -210,8 +233,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("shredded DEK for vault={} | root={}", id, hex::encode(store.ledger.root()));
         }
         Commands::CheckDeadlines { now } => {
-            let mut store = ErasureStore::load(&cli.state)?;
-            let certs = store.check_deadlines(now.unwrap_or_else(unix_now));
+            let kek = require_kek(cli.kek)?;
+            let mut store = ErasureStore::load(&cli.state, kek)?;
+            let certs = store.check_deadlines(now.unwrap_or_else(unix_now))?;
             store.save(&cli.state)?;
             println!(
                 "processed {} deadline events | root={}",
@@ -220,7 +244,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Commands::Root => {
-            let store = ErasureStore::load(&cli.state)?;
+            let kek = require_kek(cli.kek)?;
+            let store = ErasureStore::load(&cli.state, kek)?;
             println!("{}", hex::encode(store.ledger.root()));
         }
         Commands::Verify { cert, root } => {
@@ -230,23 +255,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .try_into()
                 .map_err(|_| "root must be 32-byte hex")?;
             if cert.verify(&root_bytes) {
-                println!("VALID certificate (leaf={}, mmr_size={})", cert.position.leaf_index, cert.position.mmr_size);
+                println!(
+                    "VALID certificate (leaf={}, mmr_size={})",
+                    cert.position.leaf_index, cert.position.mmr_size
+                );
             } else {
                 eprintln!("INVALID certificate");
                 std::process::exit(1);
             }
         }
-        Commands::Serve { bind } => {
+        Commands::Serve {
+            bind,
+            api_token,
+            allow_unauthenticated,
+        } => {
+            let is_loopback = bind.starts_with("127.0.0.1:") || bind.starts_with("[::1]:");
+            if !is_loopback && api_token.is_none() && !allow_unauthenticated {
+                return Err(
+                    "refusing to bind non-loopback address without --api-token / ERASURE_API_TOKEN"
+                        .into(),
+                );
+            }
+            let kek = require_kek(cli.kek)?;
             let store = if cli.state.exists() {
-                ErasureStore::load(&cli.state)?
+                ErasureStore::load(&cli.state, kek)?
             } else {
-                let s = ErasureStore::new_random();
+                let s = ErasureStore::new_with_kek(kek)?;
                 s.save(&cli.state)?;
                 s
             };
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async move {
-                let app = router(AppState::new(store, cli.state));
+                let app = router(AppState::new(store, cli.state, api_token));
                 let listener = tokio::net::TcpListener::bind(&bind).await?;
                 println!("erasure-proof API listening on http://{bind}");
                 axum::serve(listener, app).await?;

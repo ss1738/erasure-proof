@@ -1,12 +1,13 @@
-//! Axum HTTP API sidecar and NIST SP 800-88 printable HTML certificate renderer.
+//! Axum HTTP API sidecar with Bearer auth and NIST SP 800-88 printable HTML certificates.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
-    extract::{Path, State},
-    http::StatusCode,
+    extract::{Path, Request, State},
+    http::{header, StatusCode},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -23,20 +24,21 @@ use crate::vault::LawfulBasis;
 pub struct AppState {
     pub store: Arc<Mutex<ErasureStore>>,
     pub state_path: PathBuf,
+    pub api_token: Option<String>,
 }
 
 impl AppState {
-    pub fn new(store: ErasureStore, state_path: PathBuf) -> Self {
+    pub fn new(store: ErasureStore, state_path: PathBuf, api_token: Option<String>) -> Self {
         Self {
             store: Arc::new(Mutex::new(store)),
             state_path,
+            api_token,
         }
     }
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/health", get(health))
+    let protected = Router::new()
         .route("/root", get(get_root))
         .route("/vaults/seal", post(seal_vault))
         .route("/vaults/{id}/decrypt", get(decrypt_vault))
@@ -45,7 +47,36 @@ pub fn router(state: AppState) -> Router {
         .route("/verify", post(verify_certificate))
         .route("/certificates/{leaf_index}", get(get_certificate))
         .route("/certificates/{leaf_index}/html", get(get_certificate_html))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    Router::new()
+        .route("/health", get(health))
+        .merge(protected)
         .with_state(state)
+}
+
+async fn require_auth(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let Some(expected) = state.api_token.as_deref() else {
+        return Ok(next.run(req).await);
+    };
+
+    let provided = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or("");
+
+    // Constant-time comparison via blake3::Hash::eq (uses constant_time_eq).
+    if blake3::hash(provided.as_bytes()) != blake3::hash(expected.as_bytes()) {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "unauthorized".into()));
+    }
+
+    Ok(next.run(req).await)
 }
 
 #[derive(Debug)]
@@ -74,8 +105,8 @@ impl From<StoreError> for ApiError {
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("clock after epoch")
-        .as_secs()
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn subject_hash(subject: &str) -> [u8; 32] {
@@ -198,7 +229,7 @@ async fn withdraw_vault(
         .lock()
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
     let caller = if req.by == "controller" {
-        store.controller_id()
+        store.controller_id()?
     } else {
         subject_hash(&req.by)
     };
@@ -220,7 +251,7 @@ async fn check_deadlines(
         .store
         .lock()
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-    let certs = store.check_deadlines(req.now.unwrap_or_else(unix_now));
+    let certs = store.check_deadlines(req.now.unwrap_or_else(unix_now))?;
     store.save(&state.state_path)?;
     Ok(Json(certs))
 }
@@ -272,7 +303,7 @@ async fn get_certificate(
         .store
         .lock()
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-    let sk = store.signing_key();
+    let sk = store.signing_key()?;
     let cert = store
         .ledger
         .issue_signed_certificate(leaf_index, &sk)
@@ -288,7 +319,7 @@ async fn get_certificate_html(
         .store
         .lock()
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-    let sk = store.signing_key();
+    let sk = store.signing_key()?;
     let cert = store
         .ledger
         .issue_signed_certificate(leaf_index, &sk)
@@ -303,7 +334,7 @@ fn escape_html(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Render a printable NIST SP 800-88 / GDPR Art. 17 Certificate of Disposition.
+/// Render a printable NIST SP 800-88 / Global Certificate of Disposition.
 pub fn render_certificate_html(cert: &DispositionCertificate) -> String {
     let (kind, summary) = match &cert.event {
         DispositionEvent::VaultSealed {

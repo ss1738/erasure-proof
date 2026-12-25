@@ -115,12 +115,12 @@ impl DispositionLedger {
         self.events.is_empty()
     }
 
-    pub fn record(&mut self, event: DispositionEvent) -> MMRPosition {
-        let payload = serde_json::to_vec(&event).expect("DispositionEvent serializes");
+    pub fn record(&mut self, event: DispositionEvent) -> Result<MMRPosition, serde_json::Error> {
+        let payload = serde_json::to_vec(&event)?;
         let leaf_hash = hash_leaf(&payload);
         let pos = self.mmr.append(leaf_hash);
         self.events.push((event, leaf_hash));
-        pos
+        Ok(pos)
     }
 
     pub fn issue_certificate(&self, leaf_index: u64) -> Option<DispositionCertificate> {

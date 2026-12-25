@@ -1,8 +1,8 @@
 //! Envelope encryption (AES-256-GCM) and verifiable key destruction (crypto-shredding).
 //!
 //! Each sealed record gets a unique 256-bit Data Encryption Key (DEK).
-//! Erasure = zeroizing and deleting the DEK, making the ciphertext
-//! permanently mathematically unrecoverable without scanning/rewriting storage.
+//! DEKs and the controller signing key are wrapped under a master KEK before
+//! hitting disk so plaintext keys are never persisted.
 
 use aes_gcm::{
     aead::{Aead, KeyInit},
@@ -21,6 +21,8 @@ pub enum CryptoShredError {
     DecryptFailed,
     #[error("DEK has already been shredded; data is permanently unrecoverable")]
     KeyShredded,
+    #[error("invalid master KEK")]
+    InvalidKek,
 }
 
 /// Sealed ciphertext + nonce + BLAKE3 commitment (contains zero plaintext).
@@ -29,6 +31,13 @@ pub struct SealedPayload {
     pub ciphertext: Vec<u8>,
     pub nonce: [u8; 12],
     pub ct_commitment: [u8; 32],
+}
+
+/// AES-256-GCM wrapped secret (DEK or signing key) stored on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrappedSecret {
+    pub ciphertext: Vec<u8>,
+    pub nonce: [u8; 12],
 }
 
 /// Per-record 256-bit DEK, zeroized on drop.
@@ -47,6 +56,35 @@ impl DataEncryptionKey {
     pub fn shred(mut self) {
         self.key.zeroize();
     }
+}
+
+/// Derive a 256-bit master KEK from a passphrase/secret using BLAKE3 KDF.
+pub fn derive_kek(secret: &str) -> [u8; 32] {
+    blake3::derive_key("erasure-proof:master-kek:v1", secret.as_bytes())
+}
+
+/// Wrap sensitive key bytes under a 256-bit master KEK.
+pub fn wrap_secret(kek: &[u8; 32], secret: &[u8]) -> Result<WrappedSecret, CryptoShredError> {
+    let cipher = Aes256Gcm::new_from_slice(kek).map_err(|_| CryptoShredError::InvalidKek)?;
+    let mut nonce_bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(nonce, secret)
+        .map_err(|_| CryptoShredError::EncryptFailed)?;
+    Ok(WrappedSecret {
+        ciphertext,
+        nonce: nonce_bytes,
+    })
+}
+
+/// Unwrap sensitive key bytes using the 256-bit master KEK.
+pub fn unwrap_secret(kek: &[u8; 32], wrapped: &WrappedSecret) -> Result<Vec<u8>, CryptoShredError> {
+    let cipher = Aes256Gcm::new_from_slice(kek).map_err(|_| CryptoShredError::InvalidKek)?;
+    let nonce = Nonce::from_slice(&wrapped.nonce);
+    cipher
+        .decrypt(nonce, wrapped.ciphertext.as_ref())
+        .map_err(|_| CryptoShredError::DecryptFailed)
 }
 
 /// Compute `blake3("erasure-proof:ct:v1\0" || nonce || ciphertext)`.

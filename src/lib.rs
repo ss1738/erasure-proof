@@ -1,8 +1,4 @@
-//! Verifiable GDPR Art. 17 / NIST SP 800-88 erasure attestation engine.
-//!
-//! Extracted from EvaporChain's `GdprVault`, `ErasureAttestation`, and
-//! domain-separated BLAKE3 `MerkleMountainRange` accumulator — stripped of
-//! consensus, P2P, and VM overhead.
+//! Verifiable global data-erasure & NIST SP 800-88 attestation engine.
 
 pub mod api;
 pub mod attestation;
@@ -18,8 +14,8 @@ pub use attestation::{
     SanitizationMethod, SealAttestationParams,
 };
 pub use crypto_shred::{
-    commit_ciphertext, decrypt_with_dek, encrypt_with_new_dek, CryptoShredError, DataEncryptionKey,
-    SealedPayload,
+    commit_ciphertext, decrypt_with_dek, derive_kek, encrypt_with_new_dek, unwrap_secret,
+    wrap_secret, CryptoShredError, DataEncryptionKey, SealedPayload, WrappedSecret,
 };
 pub use ledger::{DispositionCertificate, DispositionEvent, DispositionLedger};
 pub use mmr::{MMRPosition, MMRProof, MerkleMountainRange};

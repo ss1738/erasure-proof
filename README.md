@@ -15,7 +15,9 @@ Holds **zero personal data** in its audit log — only 32-byte ciphertext commit
 ## Quickstart (CLI)
 
 ```bash
-# 1. Initialize keystore + MMR ledger
+export ERASURE_KEK="replace-with-strong-passphrase"
+
+# 1. Initialize KEK-wrapped keystore + MMR ledger
 cargo run -- --state store.json init
 
 # 2. Encrypt & seal a record (specify any global framework: iso27001, gdpr, ccpa, hipaa, dpdp, lgpd, pipeda, pdpa, appi, nist)
@@ -35,7 +37,9 @@ cargo run -- --state store.json verify --cert cert.json --root "$ROOT"
 ## HTTP API Sidecar
 
 ```bash
-cargo run -- --state store.json serve --bind 127.0.0.1:8080
+export ERASURE_KEK="replace-with-strong-passphrase"
+export ERASURE_API_TOKEN="replace-with-bearer-token"
+cargo run -- --state store.json serve --bind 0.0.0.0:8080
 ```
 
 Endpoints:

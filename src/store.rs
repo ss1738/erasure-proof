@@ -1,5 +1,8 @@
-//! Atomic JSON-backed state store for vaults, attestations, sealed payloads,
-//! DEK keystore, and the controller's Ed25519 signing key.
+//! Atomic JSON-backed state store with KEK-wrapped secrets.
+//!
+//! Neither the controller Ed25519 signing key nor any per-record DEK is ever
+//! written to disk in plaintext — all secrets are AES-256-GCM wrapped under
+//! the caller-supplied master KEK.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -9,12 +12,14 @@ use ed25519_dalek::SigningKey;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zeroize::Zeroize;
 
 use crate::attestation::{
     AttestationError, ErasureAttestation, NegativeProof, ObligationBasis, SanitizationMethod,
 };
 use crate::crypto_shred::{
-    decrypt_with_dek, encrypt_with_new_dek, CryptoShredError, DataEncryptionKey, SealedPayload,
+    decrypt_with_dek, encrypt_with_new_dek, unwrap_secret, wrap_secret, CryptoShredError,
+    DataEncryptionKey, SealedPayload, WrappedSecret,
 };
 use crate::ledger::{DispositionCertificate, DispositionEvent, DispositionLedger};
 use crate::vault::{LawfulBasis, RetentionVault, SealVaultParams, VaultError};
@@ -33,36 +38,53 @@ pub enum StoreError {
     Attestation(#[from] AttestationError),
     #[error("crypto-shred error: {0}")]
     Crypto(#[from] CryptoShredError),
+    #[error("failed to issue disposition certificate")]
+    CertificateIssueFailed,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct ErasureStore {
-    pub controller_signing_key: [u8; 32],
+    #[serde(skip)]
+    kek: [u8; 32],
+    pub wrapped_signing_key: WrappedSecret,
     pub ledger: DispositionLedger,
     pub vaults: BTreeMap<String, RetentionVault>,
     pub attestations: BTreeMap<String, ErasureAttestation>,
     pub payloads: BTreeMap<String, SealedPayload>,
-    /// Keystore: DEKs are removed and zeroized when crypto-shredded.
-    pub deks: BTreeMap<String, DataEncryptionKey>,
+    /// Keystore: DEKs are AES-256-GCM wrapped under `kek` and removed on shred.
+    pub wrapped_deks: BTreeMap<String, WrappedSecret>,
+}
+
+impl Drop for ErasureStore {
+    fn drop(&mut self) {
+        self.kek.zeroize();
+    }
 }
 
 impl ErasureStore {
-    pub fn new_random() -> Self {
+    pub fn new_with_kek(kek: [u8; 32]) -> Result<Self, StoreError> {
         let mut sk = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut sk);
-        Self {
-            controller_signing_key: sk,
+        let wrapped_signing_key = wrap_secret(&kek, &sk)?;
+        sk.zeroize();
+        Ok(Self {
+            kek,
+            wrapped_signing_key,
             ledger: DispositionLedger::new(),
             vaults: BTreeMap::new(),
             attestations: BTreeMap::new(),
             payloads: BTreeMap::new(),
-            deks: BTreeMap::new(),
-        }
+            wrapped_deks: BTreeMap::new(),
+        })
     }
 
-    pub fn load(path: &Path) -> Result<Self, StoreError> {
+    pub fn load(path: &Path, kek: [u8; 32]) -> Result<Self, StoreError> {
         let bytes = fs::read(path)?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let mut store: Self = serde_json::from_slice(&bytes)?;
+        store.kek = kek;
+        // Verify KEK can unwrap the controller signing key immediately on load.
+        let _ = store.signing_key()?;
+        Ok(store)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), StoreError> {
@@ -78,15 +100,21 @@ impl ErasureStore {
         Ok(())
     }
 
-    pub fn signing_key(&self) -> SigningKey {
-        SigningKey::from_bytes(&self.controller_signing_key)
+    pub fn signing_key(&self) -> Result<SigningKey, StoreError> {
+        let mut sk_bytes = unwrap_secret(&self.kek, &self.wrapped_signing_key)?;
+        let arr: [u8; 32] = sk_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| CryptoShredError::DecryptFailed)?;
+        sk_bytes.zeroize();
+        Ok(SigningKey::from_bytes(&arr))
     }
 
-    pub fn controller_id(&self) -> [u8; 32] {
-        self.signing_key().verifying_key().to_bytes()
+    pub fn controller_id(&self) -> Result<[u8; 32], StoreError> {
+        Ok(self.signing_key()?.verifying_key().to_bytes())
     }
 
-    /// Encrypt plaintext with a fresh DEK, store ciphertext + DEK, seal vault, and log to MMR.
+    /// Encrypt plaintext with a fresh DEK, wrap DEK under KEK, seal vault, and log to MMR.
     pub fn seal_record(
         &mut self,
         vault_id: impl Into<String>,
@@ -98,9 +126,11 @@ impl ErasureStore {
     ) -> Result<DispositionCertificate, StoreError> {
         let (now, expires_at) = window;
         let vault_id = vault_id.into();
-        let controller = self.controller_id();
+        let controller = self.controller_id()?;
         let (payload, dek) = encrypt_with_new_dek(plaintext)?;
         let ct_commitment = payload.ct_commitment;
+        let wrapped_dek = wrap_secret(&self.kek, &dek.key)?;
+        dek.shred();
 
         let mut vault = RetentionVault::new(&vault_id, controller);
         vault.seal(
@@ -122,33 +152,39 @@ impl ErasureStore {
             lawful_basis,
             sealed_at: now,
             expires_at,
-        });
+        })?;
 
         self.vaults.insert(vault_id.clone(), vault);
         self.payloads.insert(vault_id.clone(), payload);
-        self.deks.insert(vault_id, dek);
+        self.wrapped_deks.insert(vault_id, wrapped_dek);
 
-        let sk = self.signing_key();
-        Ok(self
-            .ledger
+        let sk = self.signing_key()?;
+        self.ledger
             .issue_signed_certificate(pos.leaf_index, &sk)
-            .expect("just recorded"))
+            .ok_or(StoreError::CertificateIssueFailed)
     }
 
-    /// Decrypt a sealed record if its DEK has not been shredded.
+    /// Decrypt a sealed record if its wrapped DEK has not been shredded.
     pub fn decrypt_record(&self, vault_id: &str) -> Result<Vec<u8>, StoreError> {
         let payload = self
             .payloads
             .get(vault_id)
             .ok_or_else(|| StoreError::VaultNotFound(vault_id.to_string()))?;
-        let dek = self
-            .deks
+        let wrapped_dek = self
+            .wrapped_deks
             .get(vault_id)
             .ok_or(CryptoShredError::KeyShredded)?;
-        Ok(decrypt_with_dek(payload, dek)?)
+        let mut raw = unwrap_secret(&self.kek, wrapped_dek)?;
+        let key: [u8; 32] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| CryptoShredError::DecryptFailed)?;
+        raw.zeroize();
+        let dek = DataEncryptionKey { key };
+        Ok(decrypt_with_dek(payload, &dek)?)
     }
 
-    /// Withdraw consent (subject or controller), zeroize & delete DEK, and emit signed NIST 800-88 cert.
+    /// Withdraw consent (subject or controller), remove wrapped DEK, and emit signed cert.
     pub fn withdraw_and_shred(
         &mut self,
         vault_id: &str,
@@ -161,9 +197,7 @@ impl ErasureStore {
             .ok_or_else(|| StoreError::VaultNotFound(vault_id.to_string()))?;
         let trigger = vault.withdraw_consent(caller, now)?;
 
-        if let Some(dek) = self.deks.remove(vault_id) {
-            dek.shred();
-        }
+        self.wrapped_deks.remove(vault_id);
 
         self.ledger.record(DispositionEvent::ShredTriggered {
             vault_id: trigger.vault_id.clone(),
@@ -171,7 +205,7 @@ impl ErasureStore {
             subject_ref: trigger.subject_ref,
             reason: trigger.reason,
             triggered_at: now,
-        });
+        })?;
 
         let pos = self.ledger.record(DispositionEvent::ErasureAttested {
             attestation_id: format!("shred-{vault_id}"),
@@ -181,35 +215,30 @@ impl ErasureStore {
             method: SanitizationMethod::CryptoShred,
             verification_code: 1,
             attested_at: now,
-        });
+        })?;
 
-        let sk = self.signing_key();
-        Ok(self
-            .ledger
+        let sk = self.signing_key()?;
+        self.ledger
             .issue_signed_certificate(pos.leaf_index, &sk)
-            .expect("just recorded"))
+            .ok_or(StoreError::CertificateIssueFailed)
     }
 
-    /// Sweep all vaults and open attestations against `now`:
-    /// - Shreds expired vaults and records `ShredTriggered` + `ErasureAttested`
-    /// - Emits `NegativeProof` (`ObligationMissed`) for lapsed un-attested obligations
-    pub fn check_deadlines(&mut self, now: u64) -> Vec<DispositionCertificate> {
+    /// Sweep all vaults and open attestations against `now`.
+    pub fn check_deadlines(&mut self, now: u64) -> Result<Vec<DispositionCertificate>, StoreError> {
         let mut issued = Vec::new();
-        let sk = self.signing_key();
+        let sk = self.signing_key()?;
 
         let vault_ids: Vec<String> = self.vaults.keys().cloned().collect();
         for vid in vault_ids {
             if let Some(trigger) = self.vaults.get_mut(&vid).and_then(|v| v.evaluate_deadline(now)) {
-                if let Some(dek) = self.deks.remove(&vid) {
-                    dek.shred();
-                }
+                self.wrapped_deks.remove(&vid);
                 self.ledger.record(DispositionEvent::ShredTriggered {
                     vault_id: trigger.vault_id,
                     ct_commitment: trigger.ct_commitment,
                     subject_ref: trigger.subject_ref,
                     reason: trigger.reason,
                     triggered_at: now,
-                });
+                })?;
                 let pos = self.ledger.record(DispositionEvent::ErasureAttested {
                     attestation_id: format!("deadline-{vid}"),
                     data_commitment: trigger.ct_commitment,
@@ -218,7 +247,7 @@ impl ErasureStore {
                     method: SanitizationMethod::CryptoShred,
                     verification_code: 1,
                     attested_at: now,
-                });
+                })?;
                 if let Some(cert) = self.ledger.issue_signed_certificate(pos.leaf_index, &sk) {
                     issued.push(cert);
                 }
@@ -230,13 +259,13 @@ impl ErasureStore {
             if let Some(neg) = self.attestations.get_mut(&aid).and_then(|a| a.check_deadline(now)) {
                 let pos = self
                     .ledger
-                    .record(DispositionEvent::ObligationMissed(NegativeProof { ..neg }));
+                    .record(DispositionEvent::ObligationMissed(NegativeProof { ..neg }))?;
                 if let Some(cert) = self.ledger.issue_signed_certificate(pos.leaf_index, &sk) {
                     issued.push(cert);
                 }
             }
         }
 
-        issued
+        Ok(issued)
     }
 }

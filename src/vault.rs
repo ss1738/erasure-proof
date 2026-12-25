@@ -159,7 +159,7 @@ impl RetentionVault {
         self.expiry_forced = true;
         Ok(ShredTrigger {
             vault_id: self.id.clone(),
-            ct_commitment: self.ct_commitment.expect("sealed"),
+            ct_commitment: self.ct_commitment.ok_or(VaultError::NotSealed)?,
             subject_ref: subject,
             obligation_basis: self.obligation_basis,
             reason: ShredReason::ConsentWithdrawn,
