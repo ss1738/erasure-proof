@@ -3,6 +3,7 @@
 pub mod api;
 pub mod attestation;
 pub mod crypto_shred;
+pub mod demo;
 pub mod ledger;
 pub mod mmr;
 pub mod store;

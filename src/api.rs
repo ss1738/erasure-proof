@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::attestation::ObligationBasis;
 use crate::crypto_shred::CryptoShredError;
+use crate::demo::DEMO_HTML;
 use crate::ledger::{DispositionCertificate, DispositionEvent};
 use crate::store::{ErasureStore, StoreError};
 use crate::vault::LawfulBasis;
@@ -51,8 +52,13 @@ pub fn router(state: AppState) -> Router {
 
     Router::new()
         .route("/health", get(health))
+        .route("/demo", get(demo_ui))
         .merge(protected)
         .with_state(state)
+}
+
+async fn demo_ui() -> Html<&'static str> {
+    Html(DEMO_HTML)
 }
 
 async fn require_auth(
