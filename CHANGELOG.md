@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 (unreleased)
+## 0.4.0 (2026-12-26)
 
 ### Changed in ways that can break a setup
 - Approving an erasure over HTTP needs a separate token for each operator (`ERASURE_APPROVER_TOKENS`). The shared `ERASURE_API_TOKEN` can no longer approve.
@@ -16,6 +16,7 @@
 - Evidence bundles, and `verify-bundle` to check them offline.
 - Anchoring with RFC 3161 authorities and Rekor logs.
 - Key wrapping with Vault Transit or AWS KMS. Tested against mock servers only.
+- Apache-2.0 licence and a security policy.
 - Compose and Kubernetes files, Python and TypeScript clients, and CI.
 
 ### Security

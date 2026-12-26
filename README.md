@@ -167,3 +167,11 @@ Run the tests and lints:
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+## Security
+
+Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
+
+## License
+
+[Apache-2.0](LICENSE)

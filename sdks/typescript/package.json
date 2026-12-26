@@ -2,6 +2,7 @@
   "name": "@erasure-proof/sdk",
   "version": "0.2.0",
   "description": "Thin TypeScript SDK and S3/Postgres/Vector-DB envelope helpers for erasure-proof.",
+  "license": "Apache-2.0",
   "type": "module",
   "main": "./client.ts",
   "exports": {
