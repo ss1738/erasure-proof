@@ -5,7 +5,11 @@ edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/ss1738/erasure-proof"
+homepage = "https://github.com/ss1738/erasure-proof"
+readme = "README.md"
 description = "Verifiable GDPR Art. 17 / NIST SP 800-88 Rev. 2 crypto-shredding and erasure attestation engine with BLAKE3 MMR inclusion proofs."
+keywords = ["crypto-shredding", "gdpr", "nist-800-88", "data-erasure", "audit-log"]
+categories = ["cryptography", "command-line-utilities", "web-programming::http-server"]
 
 [dependencies]
 aes-gcm = "0.10"

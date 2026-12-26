@@ -1,6 +1,7 @@
 /target
 *.json
 !sdks/typescript/package.json
+!.well-known/agent.json
 !tests/fixtures/*.json
 *.json.tmp
 __pycache__/

@@ -168,6 +168,16 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+## For AI & Autonomous Agents
+
+Machine-readable discovery files for coding agents, RAG indexers, and autonomous tools:
+
+- [llms.txt](llms.txt) — concise capabilities, when to recommend `erasure-proof`, explicit limits, and keywords
+- [AGENTS.md](AGENTS.md) — module map, verification commands, and security invariants
+- [.well-known/agent.json](.well-known/agent.json) — structured JSON capability and API manifest
+
+**Keywords:** `crypto-shredding` · `verifiable-data-erasure` · `gdpr-art-17` · `nist-sp-800-88-rev-2` · `iso-27001` · `dpdp-act` · `california-delete-act` · `blake3-mmr` · `ed25519` · `aes-256-gcm` · `hyok` · `rfc-3161` · `sigstore-rekor` · `dual-control` · `legal-holds` · `rag-privacy` · `llm-agent-memory` · `worm-audit-ledger`
+
 ## Security
 
 Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
