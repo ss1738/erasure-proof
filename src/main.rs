@@ -278,7 +278,8 @@ struct ServeArgs {
     /// Legacy single Bearer API token
     #[arg(long, env = "ERASURE_API_TOKEN")]
     api_token: Option<String>,
-    /// Multi-operator tokens ("alice:tok1,bob:tok2") for enforceable dual-control
+    /// One token per operator, with roles: "alice=requester:tok1,bob=approver+auditor:tok2".
+    /// Roles: app, requester, approver, holds, auditor, scheduler. No role means no limits.
     #[arg(long, env = "ERASURE_APPROVER_TOKENS")]
     approver_tokens: Option<String>,
     /// Enforce mandatory dsar_ticket_id on all new vaults
@@ -781,6 +782,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let map = parse_operator_tokens(raw)?;
                     if map.is_empty() {
                         return Err("--approver-tokens contains no name:token entries".into());
+                    }
+                    for op in map.values().filter(|op| op.roles.is_none()) {
+                        eprintln!("WARNING: operator '{}' has no roles, so its token can do everything", op.name);
                     }
                     map
                 }

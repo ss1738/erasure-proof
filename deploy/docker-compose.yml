@@ -10,7 +10,7 @@ services:
       core: 0
     environment:
       ERASURE_KEK: "${ERASURE_KEK:?Set a strong >=12-char master KEK}"
-      ERASURE_APPROVER_TOKENS: "${ERASURE_APPROVER_TOKENS:?e.g. alice:tok1,bob:tok2}"
+      ERASURE_APPROVER_TOKENS: "${ERASURE_APPROVER_TOKENS:?e.g. billing=app:tok1,alice=requester:tok2,bob=approver:tok3}"
       ERASURE_REQUIRE_DSAR_TICKET: "true"
       # Batch-anchor BLAKE3 MMR root (zero-PII!) to an RFC 3161 TSA or EU eIDAS QTSP
       # (e.g. SK ID Solutions ~€36/mo for hourly Qualified Timestamps).

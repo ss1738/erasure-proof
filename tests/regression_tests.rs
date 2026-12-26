@@ -10,7 +10,7 @@ use erasure_proof::{
     load_sqlite_store, verify_anchor_imprint,
     router, save_sqlite_store, sha256_digest, sign_aws_sigv4_with_token, AppState,
     AuditorEvidenceBundle, DispositionCertificate, DispositionEvent, DispositionLedger, ErasureStore,
-    MerkleMountainRange, SealPolicy,
+    MerkleMountainRange, parse_operator_tokens, SealPolicy,
     SqlitePaths, StorePaths,
     TimestampAnchor, TimestampProvider,
 };
@@ -1163,4 +1163,157 @@ fn serve_exits_cleanly_when_asked_to_stop() {
     Command::new("kill").arg(child.id().to_string()).status().unwrap();
     // A process killed by the signal has no exit code.
     assert_eq!(child.wait().unwrap().code(), Some(0));
+}
+
+// ---- operator roles ----
+
+async fn call(addr: std::net::SocketAddr, method: &str, path: &str, token: &str, body: &str) -> (u16, String) {
+    let resp = reqwest::Client::new()
+        .request(method.parse().unwrap(), format!("http://{addr}{path}"))
+        .bearer_auth(token)
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    (resp.status().as_u16(), resp.text().await.unwrap())
+}
+
+const FOREVER: (u64, u64) = (10, 9_000_000_000);
+
+fn seal_dual_control(store: &mut ErasureStore, id: &str, parents: &[&str]) {
+    let policy = SealPolicy { require_dual_control: true, ..SealPolicy::default() };
+    store.seal_record(id, subject(), policy, b"secret", FOREVER).unwrap();
+    store
+        .set_parent_ids(id, parents.iter().map(|p| p.to_string()).collect())
+        .unwrap();
+}
+
+#[tokio::test]
+async fn shared_token_cannot_play_both_requester_and_approver() {
+    let dir = TempDir::new("shared-token");
+    let mut store = new_store();
+    seal_dual_control(&mut store, "v", &[]);
+    let state = AppState::new(store, dir.path().join("s.json"), Some("tok".into()));
+    let shared = state.store.clone();
+    let addr = serve(state).await;
+    let (status, _) = call(addr, "POST", "/vaults/v/request-shred", "tok", r#"{"requester":"alice"}"#).await;
+    assert_eq!(status, 200);
+    let (status, _) = call(addr, "POST", "/vaults/v/approve-shred", "tok", r#"{"approver":"bob"}"#).await;
+    assert_eq!(status, 403);
+    assert!(shared.lock().unwrap().decrypt_record("v").is_ok());
+}
+
+#[test]
+fn one_person_cannot_destroy_a_dual_control_record_through_its_parent() {
+    let mut store = new_store();
+    seal(&mut store, "root", FOREVER, &[]);
+    seal(&mut store, "mid", FOREVER, &["root"]);
+    seal_dual_control(&mut store, "leaf", &["mid"]);
+    let withdrawn = store
+        .withdraw_and_shred("root", subject(), None, 20)
+        .and_then(|cert| store.cascade_from_certificate("root", &cert, 20));
+    assert!(withdrawn.is_err());
+    for id in ["root", "mid", "leaf"] {
+        assert!(store.decrypt_record(id).is_ok(), "{id} was destroyed by one person");
+    }
+
+    // Two people can still erase the whole tree.
+    store.request_shred("root", [1u8; 32], None, 30).unwrap();
+    let cert = store.approve_shred("root", [2u8; 32], 31).unwrap();
+    store.cascade_from_certificate("root", &cert, 31).unwrap();
+    assert!(store.decrypt_record("leaf").is_err());
+
+    // Once the protected record is gone it no longer blocks a withdrawal.
+    seal(&mut store, "again", FOREVER, &[]);
+    store.set_parent_ids("leaf", vec!["again".into()]).unwrap();
+    assert!(store.withdraw_and_shred("again", subject(), None, 40).is_ok());
+}
+
+#[tokio::test]
+async fn each_role_reaches_only_its_own_endpoints() {
+    const ROLES: [&str; 6] = ["app", "requester", "approver", "holds", "auditor", "scheduler"];
+    let all: &[&str] = &ROLES;
+    let routes: [(&str, &str, &[&str]); 21] = [
+        ("GET", "/root", all),
+        ("GET", "/hyok/info", all),
+        ("GET", "/anchors", all),
+        ("GET", "/vaults/none", all),
+        ("POST", "/verify", all),
+        ("POST", "/vaults/seal", &["app"]),
+        ("GET", "/vaults/none/decrypt", &["app"]),
+        ("GET", "/vaults/none/decrypt?hold_id=h", &["holds"]),
+        ("POST", "/vaults/none/withdraw", &["app"]),
+        ("POST", "/vaults/none/request-shred", &["requester"]),
+        ("POST", "/vaults/none/approve-shred", &["approver"]),
+        ("POST", "/vaults/none/cancel-shred", &["requester", "approver"]),
+        ("POST", "/vaults/none/hold", &["holds"]),
+        ("POST", "/vaults/none/release-hold", &["holds"]),
+        ("POST", "/keystore/reconcile", &["scheduler"]),
+        ("POST", "/deadlines/check", &["scheduler"]),
+        ("POST", "/anchor", &["scheduler"]),
+        ("GET", "/audit/bundle", &["auditor"]),
+        ("GET", "/audit/bundle/html", &["auditor"]),
+        ("GET", "/certificates/0", &["auditor"]),
+        ("GET", "/certificates/0/html", &["auditor"]),
+    ];
+    let dir = TempDir::new("roles");
+    let mut state = AppState::new(new_store(), dir.path().join("s.json"), None);
+    let entries: Vec<_> = ROLES.iter().map(|r| format!("{r}-user={r}:tok-{r}")).collect();
+    state.operator_tokens =
+        parse_operator_tokens(&format!("{},open:tok-open", entries.join(","))).unwrap();
+    let addr = serve(state).await;
+    for (method, path, allowed) in routes {
+        for role in ROLES {
+            let (status, body) = call(addr, method, path, &format!("tok-{role}"), "{}").await;
+            assert_ne!(status, 401, "{role} {method} {path}");
+            assert_eq!(status != 403, allowed.contains(&role), "{role} {method} {path}: {status} {body}");
+        }
+        let (status, _) = call(addr, method, path, "tok-open", "{}").await;
+        assert!(status != 401 && status != 403, "a token without roles lost {method} {path}");
+        let (status, _) = call(addr, method, path, "wrong", "{}").await;
+        assert_eq!(status, 401, "{method} {path}");
+    }
+}
+
+#[tokio::test]
+async fn dual_control_erasure_takes_a_requester_and_another_person() {
+    let dir = TempDir::new("two-people");
+    let mut store = new_store();
+    seal_dual_control(&mut store, "v", &[]);
+    let mut state = AppState::new(store, dir.path().join("s.json"), None);
+    // Alice holds both roles, on two tokens and on one.
+    state.operator_tokens = parse_operator_tokens(
+        "alice=requester:a1, alice=approver:a2, alice=requester+approver:a3, bob=approver:b",
+    )
+    .unwrap();
+    let addr = serve(state).await;
+    let ask = |action: &'static str, token: &'static str| async move {
+        call(addr, "POST", &format!("/vaults/v/{action}"), token, "{}").await.0
+    };
+    assert_eq!(ask("request-shred", "b").await, 403);
+    assert_eq!(ask("request-shred", "a1").await, 200);
+    assert_eq!(ask("approve-shred", "a1").await, 403);
+    assert_eq!(ask("approve-shred", "a2").await, 400);
+    assert_eq!(ask("approve-shred", "a3").await, 400);
+    assert_eq!(ask("approve-shred", "b").await, 200);
+}
+
+#[test]
+fn operator_token_mistakes_are_refused_without_printing_the_token() {
+    for bad in [
+        "alice=requestor:s3cret",
+        "alice=:s3cret",
+        "=app:s3cret",
+        "alice=app:",
+        "s3cret",
+        "alice:s3cret,bob:s3cret",
+    ] {
+        let err = parse_operator_tokens(bad).expect_err(bad);
+        assert!(!err.contains("s3cret"), "{err}");
+    }
+    // A token may contain ':' or '='.
+    let map = parse_operator_tokens("alice=app:to:k=en").unwrap();
+    assert!(map.contains_key(blake3::hash(b"to:k=en").as_bytes()));
+    assert!(parse_operator_tokens("alice:k=en==").unwrap().values().all(|op| op.roles.is_none()));
 }

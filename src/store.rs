@@ -66,6 +66,8 @@ pub enum StoreError {
     HoldNotFound(String, String),
     #[error("vault {0} is already shredded")]
     AlreadyShredded(String),
+    #[error("derived vault {0} requires dual-control approval; use request-shred and approve-shred")]
+    DerivedVaultNeedsApproval(String),
     #[error("hold ID must be 1-128 characters with no control characters")]
     InvalidHoldId,
     #[error("ledger failed its integrity check: an event does not match its recorded hash")]
@@ -638,8 +640,29 @@ impl ErasureStore {
         scrubbed
     }
 
-    /// Cascade crypto-shredding to all descendant vaults referencing `root_vault_id`
-    /// in `parent_ids` (BFS across lineage graph).
+    /// Every vault derived from `root_vault_id` through `parent_ids`, at any depth.
+    fn descendants(&self, root_vault_id: &str) -> Vec<String> {
+        let mut queue = vec![root_vault_id];
+        let mut visited = std::collections::BTreeSet::from([root_vault_id]);
+        let mut found = Vec::new();
+        while let Some(parent) = queue.pop() {
+            for (vid, vault) in &self.vaults {
+                if vault.parent_ids.iter().any(|p| p == parent) && visited.insert(vid) {
+                    queue.push(vid);
+                    found.push(vid.clone());
+                }
+            }
+        }
+        found
+    }
+
+    /// True while a vault still has a key and no approved erasure is waiting for it.
+    fn is_erasable(&self, vault_id: &str) -> bool {
+        self.wrapped_deks.contains_key(vault_id)
+            && self.ledger.erasure_state(vault_id).deferred.is_none()
+    }
+
+    /// Cascade crypto-shredding to all descendant vaults of `root_vault_id`.
     pub fn cascade_shred_descendants(
         &mut self,
         root_vault_id: &str,
@@ -648,56 +671,35 @@ impl ErasureStore {
         approved_by: Option<[u8; 32]>,
         now: u64,
     ) -> Result<Vec<DispositionCertificate>, StoreError> {
-        let mut queue = vec![root_vault_id.to_string()];
-        let mut visited = std::collections::BTreeSet::new();
-        visited.insert(root_vault_id.to_string());
         let mut certs = Vec::new();
-
-        while let Some(parent) = queue.pop() {
-            let children: Vec<String> = self
-                .vaults
-                .iter()
-                .filter(|(vid, v)| {
-                    !visited.contains(*vid) && v.parent_ids.iter().any(|p| p == &parent)
-                })
-                .map(|(vid, _)| vid.clone())
-                .collect();
-
-            for child_id in children {
-                visited.insert(child_id.clone());
-                queue.push(child_id.clone());
-                // Already shredded or waiting on a hold, but its own descendants may not be.
-                if !self.wrapped_deks.contains_key(&child_id)
-                    || self.ledger.erasure_state(&child_id).deferred.is_some()
-                {
-                    continue;
-                }
-                let (ct_commitment, subject_ref, obligation_basis) = {
-                    let v = self
-                        .vaults
-                        .get_mut(&child_id)
-                        .ok_or_else(|| StoreError::VaultNotFound(child_id.clone()))?;
-                    v.expiry_forced = true;
-                    (
-                        v.ct_commitment.ok_or(VaultError::NotSealed)?,
-                        v.subject_ref.ok_or(VaultError::NotSealed)?,
-                        v.obligation_basis,
-                    )
-                };
-                let trigger = ShredTrigger {
-                    vault_id: child_id.clone(),
-                    ct_commitment,
-                    subject_ref,
-                    obligation_basis,
-                    dsar_ticket_id: dsar_ticket_id.clone(),
-                    requested_by,
-                    approved_by,
-                    reason: crate::vault::ShredReason::ConsentWithdrawn,
-                    triggered_at: now,
-                };
-                let cert = self.record_shred_and_issue_cert("lineage-shred", &child_id, trigger, now)?;
-                certs.push(cert);
+        for child_id in self.descendants(root_vault_id) {
+            if !self.is_erasable(&child_id) {
+                continue;
             }
+            let (ct_commitment, subject_ref, obligation_basis) = {
+                let v = self
+                    .vaults
+                    .get_mut(&child_id)
+                    .ok_or_else(|| StoreError::VaultNotFound(child_id.clone()))?;
+                v.expiry_forced = true;
+                (
+                    v.ct_commitment.ok_or(VaultError::NotSealed)?,
+                    v.subject_ref.ok_or(VaultError::NotSealed)?,
+                    v.obligation_basis,
+                )
+            };
+            let trigger = ShredTrigger {
+                vault_id: child_id.clone(),
+                ct_commitment,
+                subject_ref,
+                obligation_basis,
+                dsar_ticket_id: dsar_ticket_id.clone(),
+                requested_by,
+                approved_by,
+                reason: crate::vault::ShredReason::ConsentWithdrawn,
+                triggered_at: now,
+            };
+            certs.push(self.record_shred_and_issue_cert("lineage-shred", &child_id, trigger, now)?);
         }
         Ok(certs)
     }
@@ -934,6 +936,14 @@ impl ErasureStore {
         now: u64,
     ) -> Result<DispositionCertificate, StoreError> {
         let caller = self.actor_ref(vault_id, caller)?;
+        // Withdrawal also erases derived vaults, so one person must not reach a protected one.
+        if let Some(protected) = self
+            .descendants(vault_id)
+            .into_iter()
+            .find(|id| self.vaults[id].require_dual_control && self.is_erasable(id))
+        {
+            return Err(StoreError::DerivedVaultNeedsApproval(protected));
+        }
         let vault = self
             .vaults
             .get_mut(vault_id)

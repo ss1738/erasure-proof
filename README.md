@@ -108,10 +108,33 @@ cargo run -- --state store.json serve --bind 0.0.0.0:8080
 
 Open `http://127.0.0.1:8080/demo` for the interactive walkthrough UI.
 
+### Operators and roles
+
+One shared `ERASURE_API_TOKEN` can do everything except approve an erasure, because the server cannot tell who is holding it. To use two-person approval, give each person and service their own token instead:
+
+```bash
+export ERASURE_APPROVER_TOKENS="billing=app:<token>,alice=requester:<token>,bob=approver+auditor:<token>,cron=scheduler:<token>"
+```
+
+| Role | Can do |
+|---|---|
+| `app` | Seal, decrypt and withdraw records |
+| `requester` | Request an erasure, or cancel a request |
+| `approver` | Approve someone else's request, or cancel it |
+| `holds` | Place and release legal holds, and read held records |
+| `auditor` | Read evidence bundles and certificates |
+| `scheduler` | Run the deadline sweep, anchoring and keystore reconciliation |
+
+- Join roles with `+`. Nobody can approve their own request, whatever roles they hold.
+- An entry without a role (`alice:<token>`) is not limited, and the server warns about it at startup.
+- Every operator can read vault status, the ledger root and the anchors, and can verify a certificate.
+- Two-person approval applies to records sealed with `require_dual_control`. An `app` token can withdraw any other record alone, unless a record derived from it is protected.
+- Roles apply to the HTTP API. Anyone with the store files and `ERASURE_KEK` can use the CLI without them.
+
 ### Docker
 
 ```bash
-export ERASURE_KEK="replace-with-strong-passphrase" ERASURE_APPROVER_TOKENS="alice:replace-me"
+export ERASURE_KEK="replace-with-strong-passphrase" ERASURE_APPROVER_TOKENS="billing=app:replace-me"
 docker compose -f deploy/docker-compose.yml up --build -d
 ```
 
@@ -125,7 +148,7 @@ The container runs as user 10001, not root. If you have a volume from an image t
 - `POST /vaults/seal`
 - `GET /vaults/{id}/decrypt` (returns `410 Gone` after key shred)
 - `POST /vaults/{id}/withdraw` (`200` when the key is destroyed, `202` with an `ErasureDeferred` certificate when a legal hold delays it)
-- `POST /vaults/{id}/request-shred` (optional `due_in_days`), `/approve-shred`, `/cancel-shred`
+- `POST /vaults/{id}/request-shred` (optional `due_in_days`), `/approve-shred` (needs a separate token for each operator), `/cancel-shred`
 - `POST /vaults/{id}/hold` and `/release-hold` with `{"hold_id": "..."}`. Read held data with `GET /vaults/{id}/decrypt?hold_id=...`; each read is written to the ledger
 - `POST /deadlines/check` (run this on a schedule: the server has no timer, so expired records stop decrypting at once but their DEKs are destroyed by this call)
 - `POST /verify`

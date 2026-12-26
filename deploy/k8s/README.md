@@ -1,6 +1,6 @@
 # Kubernetes 3-PVC Production Checklist
 
-1. **Create Secrets** (`ERASURE_KEK`, `ERASURE_APPROVER_TOKENS`, `anchor-operator-token`, optional `ERASURE_WEBHOOK_URL`/`ERASURE_WEBHOOK_SECRET`). `anchor-operator-token` must match one of the tokens in `ERASURE_APPROVER_TOKENS`; tokens are not scoped, so whoever holds it can also decrypt and approve shreds.
+1. **Create Secrets** (`ERASURE_KEK`, `ERASURE_APPROVER_TOKENS`, `anchor-operator-token`, optional `ERASURE_WEBHOOK_URL`/`ERASURE_WEBHOOK_SECRET`). `anchor-operator-token` must match one of the tokens in `ERASURE_APPROVER_TOKENS`. Give that entry only the `scheduler` role, for example `cron=scheduler:<token>`, so the cron jobs cannot read or erase records on request.
 2. **Apply manifests:**
    ```bash
    kubectl apply -f 00-pvcs.yaml -f 01-deployment.yaml -f 02-anchor-cronjob.yaml -f 03-deadline-cronjob.yaml

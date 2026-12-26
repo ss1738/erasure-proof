@@ -11,6 +11,7 @@ pub mod erasure_state;
 pub mod kms;
 pub mod ledger;
 pub mod mmr;
+pub mod operators;
 pub mod rekor;
 pub mod sqlite_store;
 pub mod store;
@@ -18,7 +19,8 @@ pub mod timestamp;
 pub mod vault;
 pub mod webhook;
 
-pub use api::{parse_operator_tokens, render_certificate_html, router, AppState};
+pub use api::{render_certificate_html, router, AppState};
+pub use operators::{parse_operator_tokens, Operator, Role};
 pub use attestation::{
     AttestationError, AttestationStatus, ErasureAttestation, NegativeProof, ObligationBasis,
     PostShredVerification, SanitizationMethod, SealAttestationParams,

@@ -12,7 +12,7 @@ use axum::{
     http::{header, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, MethodRouter},
     Extension, Json, Router,
 };
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -27,6 +27,7 @@ use zeroize::Zeroize;
 use crate::demo::DEMO_HTML;
 use crate::kms::{HyokInfo, KekProvider, KekProviderKind};
 use crate::ledger::{DispositionCertificate, DispositionEvent, TimestampAnchor};
+use crate::operators::{role_names, Operator, Role};
 use crate::sqlite_store::{save_sqlite_store, SqlitePaths};
 use crate::store::{ErasureStore, SealPolicy, StoreError, StorePaths};
 use crate::rekor::anchor_rekor;
@@ -40,6 +41,7 @@ const MAX_CLOCK_SKEW_SECS: u64 = 60;
 pub struct AuthenticatedOperator {
     pub name: String,
     pub id_hash: [u8; 32],
+    operator: Operator,
 }
 
 #[derive(Clone)]
@@ -47,8 +49,8 @@ pub struct AppState {
     pub store: Arc<Mutex<ErasureStore>>,
     pub paths: StorePaths,
     pub api_token: Option<String>,
-    /// Map of `blake3(bearer_token)` -> operator name for enforceable dual-control.
-    pub operator_tokens: BTreeMap<[u8; 32], String>,
+    /// Map of `blake3(bearer_token)` -> operator, for enforceable dual-control and roles.
+    pub operator_tokens: BTreeMap<[u8; 32], Operator>,
     pub require_dsar_ticket: bool,
     pub hyok_info: HyokInfo,
     pub kek_provider: Option<Arc<KekProvider>>,
@@ -94,45 +96,59 @@ fn persist_store(state: &AppState, store: &ErasureStore) -> Result<(), StoreErro
     }
 }
 
-/// Parse `"alice:tok1,bob:tok2"` into a map of `blake3(token) -> operator_name`.
-pub fn parse_operator_tokens(raw: &str) -> Result<BTreeMap<[u8; 32], String>, String> {
-    let mut map = BTreeMap::new();
-    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let (name, token) = entry
-            .split_once(':')
-            .ok_or_else(|| format!("invalid operator token entry '{entry}': expected name:token"))?;
-        let name = name.trim();
-        let token = token.trim();
-        if name.is_empty() || token.is_empty() {
-            return Err(format!("empty name or token in entry '{entry}'"));
-        }
-        map.insert(subject_hash(token), name.to_string());
+/// Limit a route to operators holding one of `allowed`.
+fn only(allowed: &'static [Role], route: MethodRouter<AppState>) -> MethodRouter<AppState> {
+    route.route_layer(middleware::from_fn_with_state(allowed, require_role))
+}
+
+async fn require_role(
+    State(allowed): State<&'static [Role]>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if let Some(op) = req.extensions().get::<AuthenticatedOperator>() {
+        op.ensure_role(allowed)?;
     }
-    Ok(map)
+    Ok(next.run(req).await)
+}
+
+impl AuthenticatedOperator {
+    fn ensure_role(&self, allowed: &[Role]) -> Result<(), ApiError> {
+        if self.operator.has_any(allowed) {
+            return Ok(());
+        }
+        Err(ApiError(
+            StatusCode::FORBIDDEN,
+            format!("operator '{}' needs one of these roles: {}", self.name, role_names(allowed)),
+        ))
+    }
 }
 
 pub fn router(state: AppState) -> Router {
+    use Role::*;
     let protected = Router::new()
+        // Open to every operator: no record contents, and nothing changes.
         .route("/root", get(get_root))
         .route("/hyok/info", get(get_hyok_info))
-        .route("/keystore/reconcile", post(reconcile_keystore))
-        .route("/vaults/seal", post(seal_vault))
         .route("/vaults/{id}", get(get_vault_status))
-        .route("/vaults/{id}/decrypt", get(decrypt_vault))
-        .route("/vaults/{id}/withdraw", post(withdraw_vault))
-        .route("/vaults/{id}/request-shred", post(request_shred))
-        .route("/vaults/{id}/approve-shred", post(approve_shred))
-        .route("/vaults/{id}/cancel-shred", post(cancel_shred))
-        .route("/vaults/{id}/hold", post(place_hold))
-        .route("/vaults/{id}/release-hold", post(release_hold))
-        .route("/deadlines/check", post(check_deadlines))
-        .route("/anchor", post(anchor_ledger))
         .route("/anchors", get(list_anchors))
-        .route("/audit/bundle", get(get_audit_bundle))
-        .route("/audit/bundle/html", get(get_audit_bundle_html))
         .route("/verify", post(verify_certificate))
-        .route("/certificates/{leaf_index}", get(get_certificate))
-        .route("/certificates/{leaf_index}/html", get(get_certificate_html))
+        .route("/vaults/seal", only(&[App], post(seal_vault)))
+        // `decrypt_vault` narrows this further, depending on whether a hold is named.
+        .route("/vaults/{id}/decrypt", only(&[App, Holds], get(decrypt_vault)))
+        .route("/vaults/{id}/withdraw", only(&[App], post(withdraw_vault)))
+        .route("/vaults/{id}/request-shred", only(&[Requester], post(request_shred)))
+        .route("/vaults/{id}/approve-shred", only(&[Approver], post(approve_shred)))
+        .route("/vaults/{id}/cancel-shred", only(&[Requester, Approver], post(cancel_shred)))
+        .route("/vaults/{id}/hold", only(&[Holds], post(place_hold)))
+        .route("/vaults/{id}/release-hold", only(&[Holds], post(release_hold)))
+        .route("/keystore/reconcile", only(&[Scheduler], post(reconcile_keystore)))
+        .route("/deadlines/check", only(&[Scheduler], post(check_deadlines)))
+        .route("/anchor", only(&[Scheduler], post(anchor_ledger)))
+        .route("/audit/bundle", only(&[Auditor], get(get_audit_bundle)))
+        .route("/audit/bundle/html", only(&[Auditor], get(get_audit_bundle_html)))
+        .route("/certificates/{leaf_index}", only(&[Auditor], get(get_certificate)))
+        .route("/certificates/{leaf_index}/html", only(&[Auditor], get(get_certificate_html)))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     Router::new()
@@ -163,10 +179,11 @@ async fn require_auth(
             return Err(ApiError(StatusCode::UNAUTHORIZED, "unauthorized".into()));
         };
         let tok_hash = subject_hash(tok);
-        if let Some(name) = state.operator_tokens.get(&tok_hash) {
+        if let Some(operator) = state.operator_tokens.get(&tok_hash) {
             req.extensions_mut().insert(AuthenticatedOperator {
-                name: name.clone(),
-                id_hash: subject_hash(name),
+                name: operator.name.clone(),
+                id_hash: subject_hash(&operator.name),
+                operator: operator.clone(),
             });
             return Ok(next.run(req).await);
         }
@@ -211,6 +228,9 @@ impl From<StoreError> for ApiError {
                 ApiError(StatusCode::CONFLICT, err.to_string())
             }
             StoreError::ResurrectionBlocked(msg) => ApiError(StatusCode::CONFLICT, msg),
+            StoreError::DerivedVaultNeedsApproval(_) => {
+                ApiError(StatusCode::BAD_REQUEST, err.to_string())
+            }
             StoreError::Vault(e) => ApiError(StatusCode::BAD_REQUEST, e.to_string()),
             StoreError::Attestation(e) => ApiError(StatusCode::BAD_REQUEST, e.to_string()),
             other => ApiError(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
@@ -566,8 +586,13 @@ fn erasure_response(cert: DispositionCertificate) -> (StatusCode, Json<Dispositi
 async fn decrypt_vault(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    op: Option<Extension<AuthenticatedOperator>>,
     Query(query): Query<DecryptQuery>,
 ) -> Result<Json<DecryptResponse>, ApiError> {
+    if let Some(Extension(op)) = &op {
+        let needed = if query.hold_id.is_some() { Role::Holds } else { Role::App };
+        op.ensure_role(&[needed])?;
+    }
     let (payload, wrapped_dek) = {
         let mut store = state
             .store
@@ -758,25 +783,25 @@ async fn approve_shred(
     op: Option<Extension<AuthenticatedOperator>>,
     Json(req): Json<ApproveShredPayload>,
 ) -> Result<(StatusCode, Json<DispositionCertificate>), ApiError> {
-    let approver_hash = if let Some(Extension(auth_op)) = op {
-        if let Some(body_name) = req.approver.as_deref() {
-            if body_name != auth_op.name {
-                return Err(ApiError(
-                    StatusCode::FORBIDDEN,
-                    format!(
-                        "approver '{}' does not match authenticated operator '{}'",
-                        body_name, auth_op.name
-                    ),
-                ));
-            }
-        }
-        auth_op.id_hash
-    } else {
-        let name = req.approver.ok_or_else(|| {
-            ApiError(StatusCode::BAD_REQUEST, "approver is required".into())
-        })?;
-        subject_hash(&name)
+    // Without a token per person, one caller could request and approve under two names.
+    let Some(Extension(auth_op)) = op else {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "approval needs a separate token for each operator; set ERASURE_APPROVER_TOKENS".into(),
+        ));
     };
+    if let Some(body_name) = req.approver.as_deref() {
+        if body_name != auth_op.name {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "approver '{}' does not match authenticated operator '{}'",
+                    body_name, auth_op.name
+                ),
+            ));
+        }
+    }
+    let approver_hash = auth_op.id_hash;
 
     let (cert, cascaded) = {
         let mut store = state
