@@ -159,7 +159,7 @@ fn open_ledger_read_only(path: &Path) -> Result<Connection, StoreError> {
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
     let conn = Connection::open_with_flags(path, flags).map_err(db_err)?;
-    let probe = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, u64>(0));
+    let probe = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0));
     let Err(err) = probe else {
         return Ok(conn);
     };
